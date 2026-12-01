@@ -93,7 +93,10 @@ initAuthenticationUser={"username":"rocketmq","password":"<随机24位>"}
 innerClientAuthenticationCredentials={"accessKey":"rocketmq","secretKey":"<同上>"}
 ```
 
-密码留空则自动生成并写入 Secret，`upgrade` 时通过 `lookup` 复用，不会每次换。
+密码默认值已内置在 `values.yaml`：`auth.password`（20 位，含大小写字母、数字和
+特殊字符 `%` `!`）。生产环境请改成自己的。留空则自动生成 24 位随机串并写入 Secret，
+`upgrade` 时通过 `lookup` 复用，不会每次换。
+
 取密码：
 
 ```bash
@@ -175,7 +178,7 @@ Secret 需要 `ca.crt` / `server.crt` / `server.key` 三个 key，
 | `broker.persistence.size` | `50Gi` | |
 | `broker.persistence.storageClass` | `""` | 留空用默认 StorageClass |
 | `auth.enabled` | `true` | ACL 2.0 |
-| `auth.password` | `""` | 留空自动生成 |
+| `auth.password` | `RmQ@2026%Secur3!Pass` | 20 位默认密码，留空则自动生成 |
 | `tls.enabled` | `false` | |
 | `tls.clientAuth` | `none` | `none` / `optional` / `require` |
 | `tls.validityDays` | `36500` | 100 年 |

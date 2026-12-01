@@ -11,7 +11,7 @@ Broker：
 {{- if .Values.auth.enabled }}
 
 认证（ACL 2.0）已开启，管理员账号 {{ .Values.auth.username }}。
-密码不在 values 里回显，请这样取：
+密码取自 values 里的 auth.password，也可以从 Secret 读：
 
   kubectl -n {{ .Release.Namespace }} get secret {{ include "rocketmq.aclSecretName" . }} \
     -o jsonpath='{.data.password}' | base64 -d; echo

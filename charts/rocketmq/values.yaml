@@ -168,10 +168,11 @@ auth:
   # -- 超级管理员用户名
   username: rocketmq
 
-  # -- 超级管理员密码。留空则自动生成 24 位随机串并写入 Secret，
-  #    upgrade 时通过 lookup 复用，不会每次换。
-  #    要轮换密码：helm upgrade --set auth.password=<新密码>
-  password: ""
+  # -- 超级管理员密码（20 位，含大小写字母、数字与特殊字符 % !）
+  #    这里给的是可用默认值；生产环境请改成自己的并妥善保管。
+  #    留空则会自动生成 24 位随机串并写入 Secret（upgrade 时通过 lookup 复用）。
+  #    轮换：helm upgrade --reuse-values --set auth.password=<新密码>
+  password: "RmQ@2026%Secur3!Pass"
 
   # -- 是否把用户初始化成超级管理员
   admin: true
