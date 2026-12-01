@@ -236,10 +236,10 @@ docker exec rmqbroker sh -c 'cd $ROCKETMQ_HOME/bin && ./mqadmin clusterList -n r
 
 ## Helm
 
-`charts/rocketmq/` 是配套的 Helm chart，详见 [charts/rocketmq/README.md](charts/rocketmq/README.md)。
+`charts/rocketmq-ha/` 是配套的 Helm chart，详见 [charts/rocketmq-ha/README.md](charts/rocketmq-ha/README.md)。
 
 ```bash
-helm install rmq charts/rocketmq -n mq --create-namespace
+helm install rmq charts/rocketmq-ha -n mq --create-namespace
 ```
 
 - 部署 nameserver + broker，默认 2 + 2 副本
@@ -249,7 +249,7 @@ helm install rmq charts/rocketmq -n mq --create-namespace
 
 ```bash
 # 带 TLS
-helm install rmq charts/rocketmq -n mq --create-namespace --set tls.enabled=true
+helm install rmq charts/rocketmq-ha -n mq --create-namespace --set tls.enabled=true
 ```
 
 ## 目录
@@ -258,7 +258,7 @@ helm install rmq charts/rocketmq -n mq --create-namespace --set tls.enabled=true
 dockerfiles/rocketmq.Dockerfile     UOS / 麒麟共用的镜像定义
 versions.env                       版本唯一来源
 build.sh                           本地构建脚本
-charts/rocketmq/                   配套 Helm chart
+charts/rocketmq-ha/                   配套 Helm chart
 .github/workflows/build-rocketmq.yml  CI 流水线
 .github/workflows/upstream-check.yml  每周跟踪上游新版本并自动构建
 image-build/                        上游原有构建方式（未改动）

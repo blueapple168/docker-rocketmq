@@ -1,4 +1,4 @@
-# rocketmq Helm Chart
+# rocketmq-ha Helm Chart
 
 Apache RocketMQ 5.x 信创镜像（统信 UOS Server 20 / 银河麒麟 V11）的 Helm chart。
 部署 nameserver + broker，默认开启 ACL 2.0 密码认证，可选 TLS 加密传输。
@@ -100,7 +100,7 @@ innerClientAuthenticationCredentials={"accessKey":"rocketmq","secretKey":"<同�
 取密码：
 
 ```bash
-kubectl -n mq get secret rmq-rocketmq-acl -o jsonpath='{.data.password}' | base64 -d; echo
+kubectl -n mq get secret rmq-rocketmq-ha-acl -o jsonpath='{.data.password}' | base64 -d; echo
 ```
 
 客户端必须带凭据：
@@ -141,7 +141,7 @@ Pod IP（客户端是按 `brokerIP1` 连的）。
 导出发给客户端：
 
 ```bash
-kubectl -n mq get secret rmq-rocketmq-tls-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+kubectl -n mq get secret rmq-rocketmq-ha-tls-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
 ```
 
 客户端 JVM 参数：
@@ -189,8 +189,8 @@ Secret 需要 `ca.crt` / `server.crt` / `server.key` 三个 key，
 
 ```bash
 # 看集群状态
-kubectl -n mq exec -it rmq-rocketmq-broker-0 -- \
-  ./mqadmin clusterList -n rmq-rocketmq-nameserver:9876
+kubectl -n mq exec -it rmq-rocketmq-ha-broker-0 -- \
+  ./mqadmin clusterList -n rmq-rocketmq-ha-nameserver:9876
 
 # tools.yml 已带好管理员凭据，不用额外传 accessKey/secretKey
 ```

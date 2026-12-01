@@ -1,5 +1,5 @@
 apiVersion: v2
-name: rocketmq
+name: rocketmq-ha
 description: |
   Apache RocketMQ 5.x 信创镜像（统信 UOS Server 20 / 银河麒麟 V11）的 Helm chart。
   nameserver + broker 一体化部署，默认开启 ACL 2.0 密码认证，
