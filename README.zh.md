@@ -159,6 +159,51 @@ Actions → RocketMQ 信创镜像构建 → Run workflow
   push: false
 ```
 
+### 上游版本自动跟踪
+
+`.github/workflows/upstream-check.yml`，每周一 02:00 UTC（北京时间 10:00）跑一次：
+
+```
+查 apache/rocketmq 稳定 release
+  -> 与 versions.env 比对
+  -> 有更新则改写 versions.env 并提交
+  -> 显式 dispatch build-rocketmq.yml
+  -> 构建失败则 git revert 回滚 versions.env
+```
+
+规则：
+
+| 场景 | 行为 |
+|---|---|
+| 已跟踪系列有新补丁（`5.5.1` → `5.5.2`） | 自动升级并构建 |
+| 同 major 出现更新的系列（`5.5` → `5.6.0`） | 自动追加 `5.6=5.6.0` 并构建 |
+| 跨 major（`6.0.0`） | **不自动加**，大版本可能改启动脚本，交人工判断 |
+| 上游撤回了某个系列 | 保持现有版本不动，只打 WARN |
+| 只有 prerelease / draft | 忽略 |
+
+产物 tag 沿用构建流程的规则：新版本 `5.5.2` 会产出 `5.5.2-uos`、`5.5.2-kylin`，
+同时把滚动别名 `5.5-uos`、`5.5-kylin` 指过去，旧版本 tag 保留不删。
+
+几个设计上的坑，改这个文件前先看一眼：
+
+- **提交完必须显式 dispatch。** GitHub 规定用 `GITHUB_TOKEN` 产生的 push 事件
+  不会触发新 workflow run（防递归），只有 `workflow_dispatch` /
+  `repository_dispatch` 例外。
+- **构建失败必须回滚 `versions.env`。** 否则它停在一个"上游有、但镜像没建出来"
+  的版本上，下周比对结果是"无变化"，再也不会重试 —— 静默失效。
+- **`checkout` 必须 `fetch-depth: 0`。** 回滚用的是 `git revert HEAD`，浅克隆里
+  没有 `HEAD^` 会直接失败。
+- **`inputs` 在 schedule 触发时是空的**，`inputs.x == false` 会被强转成
+  `0 == 0` 判为真，所以判断里要先挡一层 `github.event_name == 'workflow_dispatch'`。
+
+手动跑：
+
+```
+Actions → RocketMQ 上游版本跟踪 → Run workflow
+  dry_run: true          # 只检测，不提交不构建
+  auto_add_series: false # 不自动追加新系列
+```
+
 ## 运行
 
 单机（nameserver + broker，容器网络互通）：

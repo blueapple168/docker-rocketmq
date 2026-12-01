@@ -1,0 +1,300 @@
+###############################################################################
+# RocketMQ 上游版本跟踪（每周一次）
+#
+# 链路：查 apache/rocketmq 的稳定 release
+#       -> 与 versions.env 比对
+#       -> 有更新则改写 versions.env 并提交
+#       -> 触发 build-rocketmq.yml 构建并推送新 tag
+#       -> 构建失败则回滚 versions.env，下周重试
+#
+# 几个必须解释清楚的设计点：
+#
+# 1. 为什么提交完还要显式 dispatch，而不是靠 push 自动触发？
+#    GitHub 规定：用 GITHUB_TOKEN 产生的 push 事件不会触发新的 workflow run
+#    （防止递归），只有 workflow_dispatch / repository_dispatch 例外。
+#    所以这里 commit+push 之后必须显式 `gh workflow run`。
+#    反过来说，下面失败回滚的 push 也不会触发构建，正好。
+#
+# 2. 为什么构建失败要回滚 versions.env？
+#    如果只改不回滚，versions.env 会停在一个"上游有、但我们镜像没建出来"的
+#    版本上；下一周比对结果是「无变化」，于是再也不会重试 —— 静默失效。
+#    回滚后下周会自动重来。
+#
+# 3. 为什么新系列只加"最新的那个"？
+#    同一 major 下上游可能同时存在 5.0 ~ 5.6 一堆系列，全加上会导致构建矩阵
+#    爆炸。这里只在与已跟踪系列同 major、且版本号更大的情况下追加最新的一个。
+#    跨 major（如 6.x）不自动加，交给人工判断 —— 大版本升级可能改启动脚本。
+#
+# 4. 只认稳定版：跳过 draft 与 prerelease。
+###############################################################################
+name: RocketMQ 上游版本跟踪
+
+on:
+  # 每周一 02:00 UTC / 10:00 北京时间
+  schedule:
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只检测，不提交、不触发构建'
+        type: boolean
+        default: false
+      auto_add_series:
+        description: '同 major 下出现新系列时自动追加（如 5.5 -> 5.6）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write   # 改写并提交 versions.env
+  actions: write    # 触发并查询 build-rocketmq.yml
+
+# 巡检不能并发：两个实例同时改 versions.env 会打架
+concurrency:
+  group: rmq-upstream-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: 检测上游新版本
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          token: ${{ github.token }}
+          # 必须拿全历史：后面构建失败要用 `git revert HEAD`，
+          # 浅克隆里没有 HEAD^ 会直接失败
+          fetch-depth: 0
+
+      - name: 检测并更新 versions.env
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # 不能写 `inputs.auto_add_series == false && 'false' || 'true'`：
+          # schedule 触发时 inputs 为空，null == false 在 GitHub 表达式里
+          # 会被强转成 0 == 0 判为真，结果定时任务反而关掉了自动追加。
+          # 所以先用 event_name 挡一层。
+          AUTO_ADD: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_add_series == false && 'false' || 'true' }}
+        run: |
+          set -euo pipefail
+
+          echo "==> 拉取 apache/rocketmq 发布列表"
+          curl -fsSL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors \
+               --connect-timeout 20 --max-time 120 \
+               -H "Authorization: Bearer ${GH_TOKEN}" \
+               -H "Accept: application/vnd.github+json" \
+               "https://api.github.com/repos/apache/rocketmq/releases?per_page=100" \
+               -o /tmp/rel.json
+
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          AUTO_ADD = os.environ.get('AUTO_ADD', 'true') == 'true'
+          OUT = os.environ['GITHUB_OUTPUT']
+
+          rels = json.load(open('/tmp/rel.json', encoding='utf-8'))
+          if not isinstance(rels, list):
+              print('ERROR: GitHub 返回的不是列表，可能触发了限流', file=sys.stderr)
+              sys.exit(1)
+
+          # tag 形如 rocketmq-all-5.5.1；只认三段式稳定版
+          ver_re = re.compile(r'^rocketmq-all-(\d+)\.(\d+)\.(\d+)$')
+          best = {}
+          for r in rels:
+              if r.get('draft') or r.get('prerelease'):
+                  continue
+              m = ver_re.match(r.get('tag_name') or '')
+              if not m:
+                  continue
+              t = tuple(int(x) for x in m.groups())
+              key = f'{t[0]}.{t[1]}'
+              if key not in best or t > best[key][0]:
+                  best[key] = (t, f'{t[0]}.{t[1]}.{t[2]}')
+
+          if not best:
+              print('ERROR: 没解析到任何稳定版本（tag 格式变了？）', file=sys.stderr)
+              sys.exit(1)
+
+          def key_of(s):
+              return tuple(int(x) for x in s.split('.'))
+
+          print('上游稳定版本：')
+          for k in sorted(best, key=key_of):
+              print(f'  {k} -> {best[k][1]}')
+
+          # ---- 读现有 versions.env ----
+          path = 'versions.env'
+          raw = open(path, encoding='utf-8').read()
+          lines = raw.split('\n')
+          tracked = {}
+          for ln in lines:
+              s = ln.strip()
+              if not s or s.startswith('#') or '=' not in s:
+                  continue
+              k, v = s.split('=', 1)
+              tracked[k.strip()] = v.strip()
+
+          changes = []          # (系列, 原版本, 新版本, 动作)
+          newvals = dict(tracked)
+
+          # ---- 1. 已跟踪系列：有更新的补丁就升级 ----
+          for k in sorted(tracked, key=key_of):
+              up = best.get(k)
+              if not up:
+                  print(f'WARN: 上游已找不到系列 {k}（可能被撤回），保持 {tracked[k]} 不动')
+                  continue
+              if key_of(up[1]) > key_of(tracked[k]):
+                  newvals[k] = up[1]
+                  changes.append((k, tracked[k], up[1], '升级'))
+
+          # ---- 2. 同 major 下出现更新的系列：只追加最新的一个 ----
+          if AUTO_ADD and tracked:
+              maj = max(int(k.split('.')[0]) for k in tracked)
+              same_maj = [k for k in tracked if int(k.split('.')[0]) == maj]
+              cand = [k for k in best
+                      if int(k.split('.')[0]) == maj and k not in same_maj]
+              if cand:
+                  newest = max(cand, key=key_of)
+                  top = max(same_maj, key=key_of)
+                  if key_of(newest) > key_of(top):
+                      newvals[newest] = best[newest][1]
+                      changes.append((newest, '-', best[newest][1], '新增系列'))
+
+          # ---- 输出 ----
+          with open(OUT, 'a', encoding='utf-8') as f:
+              f.write(f"changed={'true' if changes else 'false'}\n")
+
+          if not changes:
+              print('==> 没有新版本，什么都不做')
+              open('/tmp/summary.md', 'w', encoding='utf-8').write(
+                  '没有新版本，versions.env 保持不变。\n')
+              sys.exit(0)
+
+          print('==> 检测到变更：')
+          for c in changes:
+              print(f'  [{c[3]}] {c[0]}: {c[1]} -> {c[2]}')
+
+          # ---- 改写 versions.env，保留原有注释与顺序 ----
+          changed_keys = {c[0] for c in changes}
+          out = []
+          for ln in lines:
+              s = ln.strip()
+              if s and not s.startswith('#') and '=' in s:
+                  k = s.split('=', 1)[0].strip()
+                  if k in changed_keys:
+                      out.append(f'{k}={newvals[k]}')
+                      continue
+              out.append(ln)
+          for c in changes:
+              if c[3] == '新增系列':
+                  if out and out[-1].strip() != '':
+                      out.append('')
+                  out.append(f'{c[0]}={newvals[c[0]]}')
+          while out and out[-1] == '':
+              out.pop()
+          open(path, 'w', encoding='utf-8', newline='\n').write('\n'.join(out) + '\n')
+
+          md = ['| 系列 | 原版本 | 新版本 | 动作 |', '|---|---|---|---|']
+          for c in changes:
+              md.append(f'| {c[0]} | {c[1]} | {c[2]} | {c[3]} |')
+          open('/tmp/summary.md', 'w', encoding='utf-8').write('\n'.join(md) + '\n')
+          PY
+
+          echo "==> 变更后的 versions.env"
+          cat versions.env
+
+      - name: 提交并推送 versions.env
+        if: steps.detect.outputs.changed == 'true' && inputs.dry_run != true
+        id: commit
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add versions.env
+          # 提交信息里带变更表格。不能直接写多行字面量：块标量里出现列 0 的
+          # 行会截断 YAML，所以用 printf 拼出来。
+          MSG="$(printf 'chore(versions): 跟踪上游 RocketMQ 新版本\n\n%s' "$(cat /tmp/summary.md)")"
+          git commit -m "$MSG"
+          git push
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "==> 已推送 $(git rev-parse --short HEAD)"
+
+      - name: 触发镜像构建
+        if: steps.detect.outputs.changed == 'true' && inputs.dry_run != true
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          REF="${GITHUB_REF_NAME:-master}"
+
+          # 提交已经推到 master，dispatch 时读到的是新版本的 versions.env
+          echo "==> 触发 build-rocketmq.yml（ref=${REF}, sha=${SHA:0:7}）"
+          gh workflow run build-rocketmq.yml --ref "$REF"
+
+          # 用 headSha 精确定位本次触发的运行，避免抓到手动的历史运行
+          RID=""
+          for _ in $(seq 1 12); do
+            sleep 10
+            RID="$(gh run list --workflow=build-rocketmq.yml --event=workflow_dispatch \
+                     --limit 20 --json databaseId,headSha \
+                     --jq ".[] | select(.headSha == \"${SHA}\") | .databaseId" \
+                   | head -1 || true)"
+            [ -n "$RID" ] && break
+          done
+          [ -n "$RID" ] || { echo "::error::触发后 2 分钟内没找到对应的运行记录"; exit 1; }
+          echo "run_id=${RID}" >> "$GITHUB_OUTPUT"
+          echo "==> 运行 ID: ${RID}"
+          echo "构建运行：https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RID}" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 等待构建结果
+        id: wait
+        if: steps.build.outputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RID: ${{ steps.build.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          # 单个架构作业上限 90 分钟，这里最多等 50 分钟；超时按失败处理
+          for _ in $(seq 1 100); do
+            ST="$(gh run view "$RID" --json status --jq .status)"
+            if [ "$ST" = "completed" ]; then
+              CONCL="$(gh run view "$RID" --json conclusion --jq .conclusion)"
+              echo "conclusion=${CONCL}" >> "$GITHUB_OUTPUT"
+              echo "==> 构建结束：${CONCL}"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "conclusion=timed_out" >> "$GITHUB_OUTPUT"
+          echo "::warning::等待构建超时，按失败处理"
+
+      - name: 构建失败则回滚 versions.env
+        if: steps.wait.outputs.conclusion != '' && steps.wait.outputs.conclusion != 'success'
+        env:
+          CONCL: ${{ steps.wait.outputs.conclusion }}
+        run: |
+          set -euo pipefail
+          echo "::error::新版本构建失败（${CONCL}），回滚 versions.env 以便下周重试"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git revert --no-edit HEAD
+          # 回滚的 push 由 GITHUB_TOKEN 发起，不会触发新构建
+          git push || echo "::warning::回滚推送失败，请手动检查 versions.env"
+          exit 1
+
+      - name: 写运行摘要
+        if: always()
+        run: |
+          {
+            echo "## RocketMQ 上游版本跟踪"
+            echo
+            if [ -f /tmp/summary.md ]; then cat /tmp/summary.md; fi
+            echo
+            echo "- 自动追加新系列：\`${{ github.event_name == 'workflow_dispatch' && inputs.auto_add_series == false && 'false' || 'true' }}\`"
+            echo "- 模式：\`${{ inputs.dry_run == true && 'dry-run（只检测）' || '正常' }}\`"
+            echo "- 构建结论：\`${{ steps.wait.outputs.conclusion || '未触发' }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
