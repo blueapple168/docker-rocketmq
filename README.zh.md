@@ -102,12 +102,32 @@ REGISTRY=ghcr.io/blueapple168 PUSH=1 ./build.sh
 
 # 固定 setuptools 版本标识的日期
 BUILD_DATE=2026.12.01 ./build.sh
+
+# 走内网发行包源
+MIRROR=https://mirror.internal/apache/rocketmq ./build.sh
 ```
 
 依赖 `docker buildx`。跨架构构建需要 QEMU：
 
 ```bash
 docker run --privileged --rm tonistiigi/binfmt --install arm64
+```
+
+### 发行包下载源
+
+`dist` 阶段按顺序探测，取第一个返回 HTTP 200 的源：
+
+| 顺序 | 源 | 说明 |
+|---|---|---|
+| 0 | `${ROCKETMQ_MIRROR}` | 可选，留空则跳过。隔离网络里自建了 dist 镜像时指向它 |
+| 1 | `https://dlcdn.apache.org/rocketmq` | 官方 CDN，只保留当前版本，实测比归档快约 4 倍 |
+| 2 | `https://archive.apache.org/dist/rocketmq` | 长期归档，一定有但很慢（126 MB 实测 950 秒） |
+
+先发 `HEAD` 请求探测再下载 —— 带着 `--retry-all-errors` 直接撞 404 会白等 10 轮重试。
+用内网源：
+
+```bash
+docker buildx build --build-arg ROCKETMQ_MIRROR=https://mirror.internal/apache/rocketmq ...
 ```
 
 ### GitHub Actions

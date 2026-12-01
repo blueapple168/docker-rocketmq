@@ -1,12 +1,12 @@
 name: docker-publish
 
 on:
+  # 只保留定时巡检 + 手动触发。
+  # 原来还挂了 push / pull_request，但本仓库是 fork，没有 DOCKERHUB_USER /
+  # DOCKERHUB_TOKEN，每次 push 都必然失败，纯粹制造红灯并占用 runner 分钟。
   schedule:
     - cron: '0 * * * *'
-  push:
-    branches: [ "master" ]
-  pull_request:
-    branches: [ "master" ]
+  workflow_dispatch:
 
 env:
   REGISTRY: docker.io
@@ -40,6 +40,20 @@ jobs:
       - name: Output the latest release version
         run: echo "The latest release version is ${{ steps.get_release.outputs.version_on_github }}"
 
+      # secrets 上下文不能直接用在 if 里，先映射成 step 输出再判断。
+      # 没有凭据时整条链路直接跳过，避免每小时一次的无意义失败。
+      - name: Check Docker Hub credentials
+        id: creds
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKERHUB_TOKEN" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DOCKERHUB_TOKEN 未配置，跳过构建（fork 仓库不向 docker.io/apache/rocketmq 推送）"
+          fi
+
       - name: Check if Docker image exists
         id: check_image
         run: |
@@ -52,11 +66,11 @@ jobs:
           fi
 
       - name: Set up Docker Buildx
-        if: env.exists == 'false'
+        if: env.exists == 'false' && steps.creds.outputs.ok == 'true'
         uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
 
       - name: Log into registry ${{ env.REGISTRY }}
-        if: env.exists == 'false' && github.event_name != 'pull_request'
+        if: env.exists == 'false' && steps.creds.outputs.ok == 'true'
         uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
         with:
           registry: ${{ env.REGISTRY }}
@@ -65,7 +79,7 @@ jobs:
 
       - name: Build and push Docker image
         id: build-and-push
-        if: env.exists == 'false'
+        if: env.exists == 'false' && steps.creds.outputs.ok == 'true'
         uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f
         with:
           context: "{{defaultContext}}:image-build"

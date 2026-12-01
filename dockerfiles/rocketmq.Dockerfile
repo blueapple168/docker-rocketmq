@@ -32,7 +32,9 @@ FROM ${JDK_IMAGE} AS jdk
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS dist
 
 ARG ROCKETMQ_VERSION=5.5.1
-ARG ROCKETMQ_MIRROR=https://archive.apache.org/dist/rocketmq
+# 可选：内网镜像源（或任意可达的 Apache 镜像），留空则用官方双源。
+# 非空时排在第一位尝试，适合隔离网络里自建了 dist 镜像的场景。
+ARG ROCKETMQ_MIRROR=""
 
 RUN set -eux; \
     apt-get update; \
@@ -41,7 +43,12 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 # 下载 + 验签 + 解压
-#   curl 参数说明（三处下载共用）：
+#   双源选择：
+#     dlcdn.apache.org   官方 CDN，只保留当前版本，速度快
+#     archive.apache.org 长期归档，一定有但很慢（实测 126MB 要 950 秒）
+#   先用 HEAD 探测再下载：带着 --retry-all-errors 去撞 404 会白等 10 轮重试，
+#   探测一次几十毫秒就能确定该用哪个源。
+#   curl 参数说明（下载共用）：
 #     --http1.1 + --retry-all-errors：archive.apache.org 走 HTTP/2 时偶发断流，
 #       而 --retry 默认不重试这类错误，不显式加上就一次断流直接失败
 #     --max-time / --speed-limit：掐断「连上了但数据不动」的假活连接
@@ -55,13 +62,24 @@ RUN set -eux; \
 RUN set -eux; \
     cd /tmp; \
     ZIP="rocketmq-all-${ROCKETMQ_VERSION}-bin-release.zip"; \
+    : "=== 双源探测：取第一个 HTTP 200 的源 ===" ; \
+    GOOD=""; \
+    for BASE in ${ROCKETMQ_MIRROR} https://dlcdn.apache.org/rocketmq https://archive.apache.org/dist/rocketmq; do \
+        CODE="$(curl -sIL --http1.1 --connect-timeout 15 --max-time 60 \
+                -o /dev/null -w '%{http_code}' \
+                "${BASE}/${ROCKETMQ_VERSION}/${ZIP}" || true)"; \
+        echo "==> 探测源 ${BASE} -> HTTP ${CODE}"; \
+        if [ "$CODE" = "200" ]; then GOOD="$BASE"; break; fi; \
+    done; \
+    [ -n "$GOOD" ] || { echo "ERROR: 两个源都拿不到 ${ZIP}（版本号写错了？）" >&2; exit 1; }; \
+    echo "==> 选用源: ${GOOD}"; \
     curl -fSL --http1.1 --retry 10 --retry-delay 5 --retry-all-errors \
          --connect-timeout 20 --max-time 1800 \
          --speed-limit 1024 --speed-time 120 \
-         -o "${ZIP}" "${ROCKETMQ_MIRROR}/${ROCKETMQ_VERSION}/${ZIP}"; \
+         -o "${ZIP}" "${GOOD}/${ROCKETMQ_VERSION}/${ZIP}"; \
     curl -fSL --http1.1 --retry 10 --retry-delay 5 --retry-all-errors \
          --connect-timeout 20 --max-time 300 \
-         -o "${ZIP}.asc" "${ROCKETMQ_MIRROR}/${ROCKETMQ_VERSION}/${ZIP}.asc"; \
+         -o "${ZIP}.asc" "${GOOD}/${ROCKETMQ_VERSION}/${ZIP}.asc"; \
     curl -fSL --http1.1 --retry 10 --retry-delay 5 --retry-all-errors \
          --connect-timeout 20 --max-time 300 \
          -o KEYS https://www.apache.org/dist/rocketmq/KEYS; \

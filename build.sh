@@ -19,6 +19,7 @@
 #   PUSH         1 = 构建后推送
 #   NO_CACHE     1 = 不用构建缓存
 #   BUILD_DATE   setuptools 版本标识用的日期，默认当天（YYYY.MM.DD）
+#   MIRROR       RocketMQ 发行包源，留空用官方双源（dlcdn -> archive）
 #   UOS_BASE / KYLIN_BASE  覆盖基础镜像
 ###############################################################################
 set -euo pipefail
@@ -35,6 +36,8 @@ TAG_PREFIX="${TAG_PREFIX:-}"
 PUSH_IN="${PUSH:-0}"
 NO_CACHE_IN="${NO_CACHE:-0}"
 BUILD_DATE_IN="${BUILD_DATE:-}"
+# 可选：内网/自建 RocketMQ 发行包镜像源，留空则用官方 dlcdn -> archive 双源
+MIRROR_IN="${MIRROR:-}"
 UOS_BASE="${UOS_BASE:-ghcr.io/blueapple168/uos-server-20-1070a:latest}"
 KYLIN_BASE="${KYLIN_BASE:-cr.kylinos.cn/kylin/kylin-server-minimal:v11-2503}"
 
@@ -81,6 +84,7 @@ echo " RocketMQ ${VERSION}（系列 ${SERIES}）"
 echo " 变体 : ${VARIANT_LIST}"
 echo " 架构 : ${ARCH_LIST}"
 echo " 日期 : ${BUILD_DATE_IN}"
+echo " 源   : ${MIRROR_IN:-官方双源（dlcdn -> archive）}"
 echo "================================================================"
 
 base_of() {
@@ -110,6 +114,7 @@ for variant in $VARIANT_LIST; do
       --build-arg "BASE_IMAGE=$(base_of "$variant")" \
       --build-arg "ROCKETMQ_VERSION=${VERSION}" \
       --build-arg "BUILD_DATE=${BUILD_DATE_IN}" \
+      --build-arg "ROCKETMQ_MIRROR=${MIRROR_IN}" \
       "${BUILD_ARGS[@]}" \
       --load \
       -t "$img" \
