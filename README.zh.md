@@ -27,16 +27,33 @@ Apache RocketMQ 镜像。同一份 `dockerfiles/rocketmq.Dockerfile` 通过 `BAS
 | setuptools | 不动 | 版本标识改写为构建日期（见下） |
 | 启动脚本 | 自带 | 复用仓库里 `image-build/scripts/` 原版，未做修改 |
 
-## 为什么必须是 JDK 8
+## 为什么必须是 JDK 8（而不是 17 / 21 / 25）
 
-发行包里的 `runserver.sh` / `runbroker.sh` 用了：
+先澄清一个常见误解：**卡住的不是字节码**。RocketMQ 5.x 的编译目标是 `1.8`，
+class 文件在 17/21/25 上都能正常加载。真正卡住的是发行包自带的启动脚本里那一堆
+JDK 8 时代的 JVM 参数。
 
-```
--Djava.ext.dirs=${JAVA_HOME}/jre/lib/ext
-```
+| 参数 | 出处 | 从哪个 JDK 起失效 |
+|---|---|---|
+| `-Djava.ext.dirs=${JAVA_HOME}/jre/lib/ext:...` | `runserver.sh` / `runbroker.sh` | **JDK 9**，扩展机制被 JEP 220 移除，启动器直接拒绝；`jre/` 目录也不存在 |
+| `-verbose:gc -Xloggc:... -XX:+PrintGCDetails` | `runserver.sh` | **JDK 9**，JEP 158 用 `-Xlog` 取代 |
+| `-XX:+PrintGCDateStamps` / `PrintGCApplicationStoppedTime` / `PrintAdaptiveSizePolicy`、`UseGCLogFileRotation` / `NumberOfGCLogFiles` / `GCLogFileSize` | `runbroker.sh` | **JDK 9** |
+| `-XX:+UseConcMarkSweepGC` 及 `CMSCompactAtFullCollection` / `CMSInitiatingOccupancyFraction` / `CMSParallelRemarkEnabled` / `CMSClassUnloadingEnabled` / `-XX:-UseParNewGC` | `runserver.sh` | **JDK 14**，JEP 363 删除 CMS |
+| `-XX:-UseBiasedLocking` | `runbroker.sh` | **JDK 18**（JDK 17 只是废弃警告） |
 
-这个选项在 JDK 9 就被移除了，`jre/` 目录也不再存在。换成 JDK 11 / 17 会直接起不来。
-所以镜像里装的是 **Temurin 8**，并且 `javac` 必须在 `PATH` 里 ——
+所以 JDK 11/17/21/25 都是**一启动就报错退出**，不是"能跑但不推荐"。
+
+真要上高版本，需要把 `runserver.sh` / `runbroker.sh` / `tools.sh` 三份脚本的
+JVM 参数整体重写：CMS 族换 G1、`-Xloggc` 换 `-Xlog:gc*:file=...:time,uptime,level,tags:filecount=5,filesize=30m`、
+删掉 `java.ext.dirs`（依赖已在 `-cp` 的 `${BASE_DIR}/lib` 里）、
+并给 Netty 补 `--add-opens java.base/java.nio=ALL-UNNAMED --add-opens java.base/sun.nio.ch=ALL-UNNAMED`。
+这是一次有实质风险的改造，本仓库**不做**，保持与上游 `apache/rocketmq-docker`
+一致的 JDK 8 路径（官方也只认证 JDK 8）。
+
+另外 JDK 25 还有一层额外风险：`sun.misc.Unsafe` 内存访问自 JDK 24 起默认告警、
+后续版本默认拒绝，Netty 4.1 会踩到。
+
+镜像里装的是 **Temurin 8**，并且 `javac` 必须在 `PATH` 里 ——
 脚本靠 `which javac` 反推 `JAVA_HOME`，找不到就 `error_exit`。
 
 ## setuptools 版本标识
