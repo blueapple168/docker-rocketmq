@@ -1,0 +1,253 @@
+{{- $brName := include "rocketmq.broker.fullname" . }}
+{{- $tlsOpts := include "rocketmq.tlsJvmOpts" (dict "Values" .Values "component" "broker") }}
+{{- $jvmExt := printf "%s %s" $tlsOpts (.Values.broker.jvm.extraOpts | default "") | trim }}
+{{- $heapOpts := include "rocketmq.heapOpts" (dict "jvm" .Values.broker.jvm "limit" .Values.broker.resources.limits.memory) }}
+{{- /*
+  轮换 ACL 密码时，broker.conf 变了但 StatefulSet spec 没变，Pod 不会自动滚动，
+  会一直用旧密码。这里把显式设置的密码算进 checksum 触发滚动。
+  自动生成的密码跨 upgrade 由 lookup 复用、不会变，所以不需要参与。
+*/}}
+{{- $aclSum := "" }}
+{{- if .Values.auth.enabled }}
+{{- $aclSum = printf "%s|%s" .Release.Name (.Values.auth.password | toString) | sha256sum }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $brName }}-headless
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "rocketmq.broker.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: broker
+      port: {{ .Values.broker.port }}
+      targetPort: broker
+      protocol: TCP
+    - name: fast
+      port: {{ .Values.broker.fastPort }}
+      targetPort: fast
+      protocol: TCP
+    - name: ha
+      port: {{ .Values.broker.haPort }}
+      targetPort: ha
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $brName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  type: {{ .Values.broker.service.type }}
+  selector:
+    {{- include "rocketmq.broker.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: broker
+      port: {{ .Values.broker.port }}
+      targetPort: broker
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $brName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  replicas: {{ .Values.broker.replicaCount }}
+  serviceName: {{ $brName }}-headless
+  # 各 broker 互相独立，并行启动比串行快得多
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "rocketmq.broker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rocketmq.broker.selectorLabels" . | nindent 8 }}
+      annotations:
+        # 配置一变就滚动，避免改了 broker.conf 却不生效
+        checksum/config: {{ printf "%s|%s|%s|%s|%s|%s" (.Values.broker.config | toString) (.Values.clusterName | toString) (.Values.auth.enabled | toString) (toString .Values.broker.jvm.maxRAMPercentage) (toString .Values.broker.jvm.directMemoryPercentage) (.Values.broker.resources.limits.memory | toString) | sha256sum }}
+        checksum/acl: {{ $aclSum | quote }}
+        {{- with .Values.broker.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.broker.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: 60
+      {{- if .Values.tls.enabled }}
+      initContainers:
+        - name: tls-cert
+          image: {{ include "rocketmq.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/bash", "/home/rocketmq/tls/init-certs.sh"]
+          securityContext:
+            runAsUser: 3000
+            runAsGroup: 3000
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: HEADLESS_SVC
+              value: {{ $brName }}-headless
+            - name: VALIDITY_DAYS
+              value: {{ .Values.tls.validityDays | quote }}
+            - name: KEY_PASSWORD
+              value: {{ .Values.tls.keyPassword | quote }}
+            - name: CERT_ORG
+              value: {{ .Values.tls.selfSigned.organization | quote }}
+            - name: CERT_COUNTRY
+              value: {{ .Values.tls.selfSigned.country | quote }}
+            - name: EXTRA_DNS
+              value: {{ join " " .Values.tls.selfSigned.extraDnsNames | quote }}
+            - name: EXTRA_IPS
+              value: {{ join " " .Values.tls.selfSigned.extraIpAddresses | quote }}
+          volumeMounts:
+            - name: tls-config
+              mountPath: /home/rocketmq/tls
+              readOnly: true
+            - name: certs
+              mountPath: /home/rocketmq/certs
+            - name: ca
+              mountPath: /ca
+              readOnly: true
+      {{- end }}
+      containers:
+        - name: broker
+          image: {{ include "rocketmq.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # $(POD_NAME) 由 kubelet 从 env 展开，指向 ConfigMap 里对应的那份 broker.conf
+          args:
+            - broker
+            - -c
+            - /home/rocketmq/conf-extra/$(POD_NAME)
+          env:
+            - name: HEAP_OPTS
+              value: {{ $heapOpts | quote }}
+            - name: JAVA_OPT_EXT
+              value: {{ $jvmExt | quote }}
+            - name: NAMESRV_ADDR
+              value: {{ include "rocketmq.nameserverAddr" . | quote }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: broker
+              containerPort: {{ .Values.broker.port }}
+              protocol: TCP
+            - name: fast
+              containerPort: {{ .Values.broker.fastPort }}
+              protocol: TCP
+            - name: ha
+              containerPort: {{ .Values.broker.haPort }}
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: broker
+            {{- toYaml .Values.broker.readinessProbe | nindent 12 }}
+          livenessProbe:
+            tcpSocket:
+              port: broker
+            {{- toYaml .Values.broker.livenessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.broker.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /home/rocketmq/conf-extra
+              readOnly: true
+            # mqadmin 固定读 $ROCKETMQ_HOME/conf/tools.yml，用 subPath 挂进去，
+            # 不能整目录挂，否则会把镜像自带的 logback 配置盖掉
+            - name: config
+              mountPath: /home/rocketmq/conf/tools.yml
+              subPath: tools.yml
+              readOnly: true
+            - name: store
+              mountPath: /home/rocketmq/store
+            - name: logs
+              mountPath: /home/rocketmq/logs
+            {{- if .Values.tls.enabled }}
+            - name: tls-config
+              mountPath: /home/rocketmq/tls
+              readOnly: true
+            - name: certs
+              mountPath: /home/rocketmq/certs
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $brName }}-config
+        - name: logs
+          emptyDir: {}
+        {{- if .Values.tls.enabled }}
+        - name: tls-config
+          configMap:
+            name: {{ include "rocketmq.fullname" . }}-tls
+        - name: certs
+          emptyDir: {}
+        - name: ca
+          secret:
+            secretName: {{ include "rocketmq.tlsCASecretName" . }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if not .Values.broker.persistence.enabled }}
+        - name: store
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.broker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.broker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.broker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.broker.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: store
+      spec:
+        accessModes:
+          {{- toYaml .Values.broker.persistence.accessModes | nindent 10 }}
+        {{- if .Values.broker.persistence.storageClass }}
+        storageClassName: {{ .Values.broker.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.broker.persistence.size }}
+  {{- end }}

@@ -1,0 +1,26 @@
+apiVersion: v2
+name: rocketmq
+description: |
+  Apache RocketMQ 5.x 信创镜像（统信 UOS Server 20 / 银河麒麟 V11）的 Helm chart。
+  nameserver + broker 一体化部署，默认开启 ACL 2.0 密码认证，
+  可选 TLS 加密传输：自签 CA 默认 100 年有效期，也可挂载自有证书。
+type: application
+version: 1.0.0
+appVersion: "5.5.1"
+kubeVersion: ">=1.24.0-0"
+keywords:
+  - rocketmq
+  - mq
+  - message-queue
+  - middleware
+  - uos
+  - kylin
+home: https://github.com/blueapple168/docker-rocketmq
+sources:
+  - https://github.com/apache/rocketmq
+  - https://github.com/blueapple168/docker-rocketmq
+maintainers:
+  - name: blueapple168
+annotations:
+  # 与 dockerfiles/rocketmq.Dockerfile 的产出一一对应
+  rocketmq.image.tags: "5.5.1-uos, 5.5.1-kylin"

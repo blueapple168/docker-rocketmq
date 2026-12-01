@@ -234,13 +234,33 @@ docker exec rmqbroker sh -c 'cd $ROCKETMQ_HOME/bin && ./mqadmin clusterList -n r
 | 10909 / 10911 / 10912 | broker（VIP / 主端口 / HA） |
 | 8080 / 8081 / 7001 | proxy / dashboard |
 
+## Helm
+
+`charts/rocketmq/` 是配套的 Helm chart，详见 [charts/rocketmq/README.md](charts/rocketmq/README.md)。
+
+```bash
+helm install rmq charts/rocketmq -n mq --create-namespace
+```
+
+- 部署 nameserver + broker，默认 2 + 2 副本
+- 默认开启 ACL 2.0 密码认证（5.3.3 起 ACL 1.0 已移除），密码自动生成并落 Secret
+- 可选 TLS：自签 CA 默认 100 年有效期，服务端证书由 Pod 用 openssl 签发（PKCS#8）
+- JVM 内存按 `resources.limits.memory` 的百分比动态计算，不写死 `-Xmx`
+
+```bash
+# 带 TLS
+helm install rmq charts/rocketmq -n mq --create-namespace --set tls.enabled=true
+```
+
 ## 目录
 
 ```
 dockerfiles/rocketmq.Dockerfile     UOS / 麒麟共用的镜像定义
 versions.env                       版本唯一来源
 build.sh                           本地构建脚本
+charts/rocketmq/                   配套 Helm chart
 .github/workflows/build-rocketmq.yml  CI 流水线
+.github/workflows/upstream-check.yml  每周跟踪上游新版本并自动构建
 image-build/                        上游原有构建方式（未改动）
 image-build-ci/                     上游 CI 构建方式（未改动）
 ```

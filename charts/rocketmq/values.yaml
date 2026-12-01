@@ -1,0 +1,228 @@
+###############################################################################
+# RocketMQ 信创 Helm chart 默认值
+#
+# 最小可用：
+#   helm install rmq . -n mq --create-namespace
+#
+# 带 TLS：
+#   helm install rmq . -n mq --create-namespace \
+#     --set tls.enabled=true
+#
+# 注意：镜像必须是 dockerfiles/rocketmq.Dockerfile 构建出来的产物，
+# 上游 apache/rocketmq 镜像的目录结构、uid、启动脚本都不同，不能直接用。
+###############################################################################
+
+# -- 覆盖 chart 名（默认 rocketmq）
+nameOverride: ""
+# -- 覆盖完整名（默认 <release>-rocketmq）
+fullnameOverride: ""
+
+image:
+  # -- 镜像仓库。信创镜像由本仓库 dockerfiles/rocketmq.Dockerfile 构建后推到内网仓库
+  repository: mcr.dev.mop.cnpc:8443/library/rocketmq
+  # -- 镜像 tag：<版本>-<uos|kylin>
+  tag: "5.5.1-uos"
+  pullPolicy: IfNotPresent
+
+# -- 内网仓库通常需要认证，在这里填 imagePullSecret 名称
+imagePullSecrets: []
+
+# -- 集群名，对应 brokerClusterName
+clusterName: DefaultCluster
+
+# =============================================================================
+# NameServer
+# =============================================================================
+nameserver:
+  # -- 副本数。nameserver 无状态，2 副本可避免单点
+  replicaCount: 2
+
+  port: 9876
+
+  # -- JVM 内存参数：按容器 memory limit 的百分比动态计算，不写死 -Xmx。
+  #    JDK 8u191+ 起 JVM 自动读 cgroup limit（UseContainerSupport 默认开），
+  #    所以改了 resources.limits.memory 就等于改了堆大小。
+  jvm:
+    # -- 初始堆占 limit 的百分比
+    initialRAMPercentage: 50.0
+    # -- 最大堆占 limit 的百分比
+    maxRAMPercentage: 75.0
+    # -- 直接内存占 limit 的百分比。nameserver 不是堆外内存大户，默认不设
+    directMemoryPercentage: 0
+    # -- 直接内存绝对值（如 "1g"），填了就优先于上面的百分比
+    directMemorySize: ""
+    # -- 额外的 JVM 参数
+    extraOpts: ""
+
+  # -- 额外写入 namesrv.conf 的配置（每行 key=value）
+  config: |
+    defaultThreadPoolNums=16
+
+  resources:
+    limits:
+      cpu: "1"
+      memory: 2Gi
+    requests:
+      cpu: 250m
+      memory: 1Gi
+
+  service:
+    # -- ClusterIP / NodePort / LoadBalancer
+    type: ClusterIP
+
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  podSecurityContext:
+    fsGroup: 3000
+
+  securityContext: {}
+
+# =============================================================================
+# Broker
+# =============================================================================
+broker:
+  # -- 副本数。每个副本是一个独立的 master（brokerName 各不相同），
+  #    不做 master/slave 主从；需要主从请改用 DLedger / Controller 模式。
+  replicaCount: 2
+
+  port: 10911
+  haPort: 10912
+  fastPort: 10909
+
+  # -- JVM 内存参数：按容器 memory limit 的百分比动态计算。
+  #    ⚠️ RocketMQ broker 重度使用 DirectByteBuffer，直接内存必须显式限制：
+  #    JDK 8 里不设 -XX:MaxDirectMemorySize 时它默认等于最大堆，
+  #    堆 75% + 直接内存 75% = 150% limit，高负载一定被 OOMKilled。
+  #    所以这里的 maxRAMPercentage + directMemoryPercentage 之和建议不超过 90。
+  jvm:
+    # -- 初始堆占 limit 的百分比
+    initialRAMPercentage: 50.0
+    # -- 最大堆占 limit 的百分比
+    maxRAMPercentage: 70.0
+    # -- 直接内存占 limit 的百分比（按 resources.limits.memory 换算成字节）
+    directMemoryPercentage: 20.0
+    # -- 直接内存绝对值（如 "2g"），填了就优先于上面的百分比
+    directMemorySize: ""
+    # -- 额外的 JVM 参数
+    extraOpts: ""
+
+  # -- 覆盖 brokerIP1。留空则由 RocketMQ 自动探测（K8s 下即 Pod IP，通常正确）；
+  #    多网卡 / 特殊 CNI 环境下如果客户端连不上，把它设成节点 IP 或宿主机地址
+  brokerIP1: ""
+
+  # -- 额外写入 broker.conf 的配置（每行 key=value），会覆盖下面的默认值
+  config: |
+    autoCreateTopicEnable=false
+    autoCreateSubscriptionGroup=true
+
+  persistence:
+    enabled: true
+    # -- 留空则用集群默认 StorageClass
+    storageClass: ""
+    size: 50Gi
+    accessModes:
+      - ReadWriteOnce
+
+  resources:
+    limits:
+      cpu: "2"
+      memory: 8Gi
+    requests:
+      cpu: "1"
+      memory: 8Gi
+
+  service:
+    type: ClusterIP
+
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  podSecurityContext:
+    fsGroup: 3000
+
+  securityContext: {}
+
+  # -- 探针初始延迟。broker 启动要加载 commitlog，磁盘慢时适当加大
+  readinessProbe:
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    failureThreshold: 6
+  livenessProbe:
+    initialDelaySeconds: 60
+    periodSeconds: 15
+    failureThreshold: 4
+
+# =============================================================================
+# 认证（ACL 2.0）
+# =============================================================================
+auth:
+  # -- 是否开启 ACL 2.0 密码认证。RocketMQ 5.3.3 起 ACL 1.0 已移除，
+  #    这里只实现 2.0 的配置方式
+  enabled: true
+
+  # -- 超级管理员用户名
+  username: rocketmq
+
+  # -- 超级管理员密码。留空则自动生成 24 位随机串并写入 Secret，
+  #    upgrade 时通过 lookup 复用，不会每次换。
+  #    要轮换密码：helm upgrade --set auth.password=<新密码>
+  password: ""
+
+  # -- 是否把用户初始化成超级管理员
+  admin: true
+
+# =============================================================================
+# TLS
+# =============================================================================
+tls:
+  # -- 是否开启 TLS 加密传输
+  enabled: false
+
+  # -- 已存在的证书 Secret（自带证书时用）。需要包含这些 key：
+  #      ca.crt  server.crt  server.key
+  #    server.key 必须是 PKCS8（未加密或加密均可），
+  #    否则 Netty 会报 "Input stream does not contain valid private key"。
+  #    设置后 selfSigned.enabled 自动失效。
+  existingSecret: ""
+
+  # -- 服务端是否要求客户端出示证书（mTLS）。none = 只加密不校验客户端
+  #    可选：none | require
+  clientAuth: none
+
+  # -- 证书有效期（天）。36500 = 100 年
+  validityDays: 36500
+
+  # -- 私钥密码。留空则生成未加密的 PKCS8 私钥。
+  #    非空时用 openssl pkcs8 -v2 aes-256-cbc 加密，并写进 tls.properties
+  keyPassword: ""
+
+  # -- broker 作为客户端连 nameserver 时是否严格校验对端证书。
+  #    证书 SAN 已覆盖服务名（<fullname>-nameserver.<ns>.svc），正常可保持 true
+  verifyServerCert: true
+
+  selfSigned:
+    # -- 由 Helm 生成 CA（有效期 = tls.validityDays），
+    #    每个 Pod 启动时用 initContainer 以该 CA 签发自己的服务端证书
+    enabled: true
+    # -- CA 证书的 CN
+    caCommonName: rocketmq-ca
+    # -- 证书 Subject 里的 O / C
+    organization: RocketMQ
+    country: CN
+    # -- 额外的 SAN（DNS 名 / IP），客户端用外部域名或节点 IP 访问时填这里
+    extraDnsNames: []
+    extraIpAddresses: []
+
+# =============================================================================
+# 全局
+# =============================================================================
+# -- 额外加到所有 Pod 的环境变量
+extraEnv: []
+
+# -- 额外标签
+extraLabels: {}

@@ -1,0 +1,37 @@
+{{- if .Values.tls.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rocketmq.fullname" . }}-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+data:
+  tls.properties: |
+    # 关闭 test 模式，否则会加载内置的测试证书
+    tls.test.mode.enable=false
+
+    # 服务端证书（由 initContainer 用 CA 现场签发，PKCS#8）
+    tls.server.keyPath=/home/rocketmq/certs/server.key
+    tls.server.certPath=/home/rocketmq/certs/server.crt
+    # 是否要求客户端出示证书：none / optional / require
+    tls.server.need.client.auth={{ .Values.tls.clientAuth }}
+    # require 时才严格校验客户端证书链
+    tls.server.authClient={{ eq .Values.tls.clientAuth "require" }}
+    tls.server.trustCertPath=/home/rocketmq/certs/ca.crt
+    {{- if .Values.tls.keyPassword }}
+
+    # 私钥密码（私钥由 openssl pkcs8 -v2 aes-256-cbc 加密）
+    tls.server.keyPassword={{ .Values.tls.keyPassword }}
+    {{- end }}
+
+    # broker 作为客户端连 nameserver 时用
+    tls.client.authServer={{ .Values.tls.verifyServerCert }}
+    tls.client.trustCertPath=/home/rocketmq/certs/ca.crt
+
+  # 每个 Pod 启动时用 CA 给自己签发服务端证书。
+  # 放 ConfigMap 里而不是内联到 args，一是避免 YAML 缩进出错，
+  # 二是排障时可以直接 kubectl describe cm 看到脚本内容。
+  init-certs.sh: |
+    {{- include "rocketmq.tlsInitScript" . | nindent 4 }}
+{{- end }}

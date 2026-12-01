@@ -1,0 +1,98 @@
+{{- /*
+  ACL 凭据 + broker 配置。
+
+  两者放在同一个模板里是刻意的：ACL 密码只在文件顶部求值一次。
+  首次安装时集群里还没有 Secret，lookup 取不到，如果拆到两个模板各自
+  include 一次 "rocketmq.aclPassword"，会各生成一个不同的随机密码，
+  Secret / broker.conf / tools.yml 三处对不上，broker 起不来也连不上。
+*/}}
+{{- $auth := .Values.auth }}
+{{- $aclUser := "" }}
+{{- $aclPass := "" }}
+{{- if $auth.enabled }}
+{{- $aclUser = $auth.username }}
+{{- $aclPass = include "rocketmq.aclPassword" . }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "rocketmq.aclSecretName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  username: {{ $aclUser | quote }}
+  password: {{ $aclPass | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rocketmq.broker.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+data:
+  {{- $root := . }}
+  {{- range $i := until (int .Values.broker.replicaCount) }}
+  {{ include "rocketmq.broker.fullname" $ }}-{{ $i }}: |
+    # ---- 集群与身份 ----
+    brokerClusterName={{ $root.Values.clusterName }}
+    brokerName={{ include "rocketmq.broker.fullname" $ }}-{{ $i }}
+    brokerId=0
+    brokerRole=ASYNC_MASTER
+    namesrvAddr={{ include "rocketmq.nameserverAddr" $root }}
+    listenPort={{ $root.Values.broker.port }}
+    haListenPort={{ $root.Values.broker.haPort }}
+    fastListenPort={{ $root.Values.broker.fastPort }}
+    {{- if $root.Values.broker.brokerIP1 }}
+    brokerIP1={{ $root.Values.broker.brokerIP1 }}
+    {{- end }}
+
+    # ---- 存储 ----
+    storePathRootDir=/home/rocketmq/store
+    storePathCommitLog=/home/rocketmq/store/commitlog
+    storePathConsumeQueue=/home/rocketmq/store/consumequeue
+    storePathIndex=/home/rocketmq/store/index
+    storeCheckpoint=/home/rocketmq/store/checkpoint
+    abortFile=/home/rocketmq/store/abort
+    deleteWhen=04
+    fileReservedTime=72
+    flushDiskType=ASYNC_FLUSH
+    mapedFileSizeCommitLog=1073741824
+
+    # ---- 5.x 常用开关 ----
+    enablePropertyFilter=true
+    timerWheelEnable=true
+    timerMaxDelaySec=86400
+    transactionCheckInterval=60000
+    transactionCheckMaxTimeInMs=14400000
+    enableNameServerAddressResolve=true
+    maxMessageSize=5242880
+    {{- if $auth.enabled }}
+
+    # ---- ACL 2.0（5.3.3 起 ACL 1.0 已移除，只能这么配）----
+    authenticationEnabled=true
+    authenticationProvider=org.apache.rocketmq.auth.authentication.provider.DefaultAuthenticationProvider
+    authenticationMetadataProvider=org.apache.rocketmq.auth.authentication.provider.LocalAuthenticationMetadataProvider
+    authenticationStrategy=org.apache.rocketmq.auth.authentication.strategy.StatefulAuthenticationStrategy
+    authorizationEnabled=true
+    authorizationProvider=org.apache.rocketmq.auth.authorization.provider.DefaultAuthorizationProvider
+    authorizationMetadataProvider=org.apache.rocketmq.auth.authorization.provider.LocalAuthorizationMetadataProvider
+    authorizationStrategy=org.apache.rocketmq.auth.authorization.strategy.StatefulAuthorizationStrategy
+    # 首次启动创建超级管理员
+    initAuthenticationUser={"username":"{{ $aclUser }}","password":"{{ $aclPass }}"}
+    # 组件间通信凭据（broker 内部、主从同步等）
+    innerClientAuthenticationCredentials={"accessKey":"{{ $aclUser }}","secretKey":"{{ $aclPass }}"}
+    {{- end }}
+
+    # ---- 用户自定义（放在最后，可覆盖以上任意项）----
+    {{- with $root.Values.broker.config }}
+    {{- . | trim | nindent 4 }}
+    {{- end }}
+  {{- end }}
+
+  # mqadmin 用它读管理员凭据：kubectl exec ... -- ./mqadmin clusterList -n ...
+  tools.yml: |
+    accessKey: {{ $aclUser | quote }}
+    secretKey: {{ $aclPass | quote }}

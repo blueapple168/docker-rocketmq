@@ -1,0 +1,188 @@
+{{- $nsName := include "rocketmq.nameserver.fullname" . }}
+{{- $tlsOpts := include "rocketmq.tlsJvmOpts" (dict "Values" .Values "component" "nameserver") }}
+{{- $jvmExt := printf "%s %s" $tlsOpts (.Values.nameserver.jvm.extraOpts | default "") | trim }}
+{{- $heapOpts := include "rocketmq.heapOpts" (dict "jvm" .Values.nameserver.jvm "limit" .Values.nameserver.resources.limits.memory) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $nsName }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+data:
+  namesrv.conf: |
+    {{- with .Values.nameserver.config }}
+    {{- . | trim | nindent 4 }}
+    {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $nsName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nameserver
+spec:
+  type: {{ .Values.nameserver.service.type }}
+  selector:
+    {{- include "rocketmq.nameserver.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: nameserver
+      port: {{ .Values.nameserver.port }}
+      targetPort: nameserver
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $nsName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nameserver
+spec:
+  replicas: {{ .Values.nameserver.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "rocketmq.nameserver.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rocketmq.nameserver.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ printf "%s|%s|%s|%s" (.Values.nameserver.config | toString) (toString .Values.nameserver.jvm.maxRAMPercentage) (toString .Values.nameserver.jvm.initialRAMPercentage) (.Values.nameserver.resources.limits.memory | toString) | sha256sum }}
+        {{- with .Values.nameserver.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.nameserver.podSecurityContext | nindent 8 }}
+      {{- if .Values.tls.enabled }}
+      initContainers:
+        - name: tls-cert
+          image: {{ include "rocketmq.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/bash", "/home/rocketmq/tls/init-certs.sh"]
+          securityContext:
+            runAsUser: 3000
+            runAsGroup: 3000
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # nameserver 的证书要能被 broker 用服务名校验通过
+            - name: HEADLESS_SVC
+              value: {{ $nsName }}
+            - name: VALIDITY_DAYS
+              value: {{ .Values.tls.validityDays | quote }}
+            - name: KEY_PASSWORD
+              value: {{ .Values.tls.keyPassword | quote }}
+            - name: CERT_ORG
+              value: {{ .Values.tls.selfSigned.organization | quote }}
+            - name: CERT_COUNTRY
+              value: {{ .Values.tls.selfSigned.country | quote }}
+            - name: EXTRA_DNS
+              value: {{ join " " .Values.tls.selfSigned.extraDnsNames | quote }}
+            - name: EXTRA_IPS
+              value: {{ join " " .Values.tls.selfSigned.extraIpAddresses | quote }}
+          volumeMounts:
+            - name: tls-config
+              mountPath: /home/rocketmq/tls
+              readOnly: true
+            - name: certs
+              mountPath: /home/rocketmq/certs
+            - name: ca
+              mountPath: /ca
+              readOnly: true
+      {{- end }}
+      containers:
+        - name: nameserver
+          image: {{ include "rocketmq.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - nameserver
+            - -c
+            - /home/rocketmq/conf-extra/namesrv.conf
+          env:
+            - name: HEAP_OPTS
+              value: {{ $heapOpts | quote }}
+            - name: JAVA_OPT_EXT
+              value: {{ $jvmExt | quote }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: nameserver
+              containerPort: {{ .Values.nameserver.port }}
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: nameserver
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            tcpSocket:
+              port: nameserver
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 4
+          resources:
+            {{- toYaml .Values.nameserver.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /home/rocketmq/conf-extra
+              readOnly: true
+            {{- if .Values.tls.enabled }}
+            - name: tls-config
+              mountPath: /home/rocketmq/tls
+              readOnly: true
+            - name: certs
+              mountPath: /home/rocketmq/certs
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $nsName }}-config
+        {{- if .Values.tls.enabled }}
+        - name: tls-config
+          configMap:
+            name: {{ include "rocketmq.fullname" . }}-tls
+        - name: certs
+          emptyDir: {}
+        - name: ca
+          secret:
+            secretName: {{ include "rocketmq.tlsCASecretName" . }}
+            defaultMode: 0400
+        {{- end }}
+      {{- with .Values.nameserver.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nameserver.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nameserver.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

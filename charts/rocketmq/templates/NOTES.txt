@@ -1,0 +1,75 @@
+RocketMQ {{ .Chart.AppVersion }} 已部署到命名空间 {{ .Release.Namespace }}。
+
+NameServer 地址（客户端 namesrvAddr / NAMESRV_ADDR 填这个）：
+  {{ include "rocketmq.nameserverAddr" . }}
+
+Broker：
+  客户端实际连的是 nameserver 返回的 brokerIP1（K8s 下即 Pod IP），
+  下面这个 Service 只是方便在同一命名空间内做端口转发/调试：
+  {{ include "rocketmq.broker.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.broker.port }}
+
+{{- if .Values.auth.enabled }}
+
+认证（ACL 2.0）已开启，管理员账号 {{ .Values.auth.username }}。
+密码不在 values 里回显，请这样取：
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "rocketmq.aclSecretName" . }} \
+    -o jsonpath='{.data.password}' | base64 -d; echo
+
+客户端接入（Java，remoting 协议）：
+
+  SessionCredentials cred = new SessionCredentials("<user>", "<password>");
+  producer.setSessionCredentials(cred);   // consumer 同理
+
+用 mqadmin 排查：
+
+  kubectl -n {{ .Release.Namespace }} exec -it {{ include "rocketmq.broker.fullname" . }}-0 -- \
+    ./mqadmin clusterList -n {{ include "rocketmq.nameserverAddr" . }}
+
+  （tools.yml 已经带好管理员凭据，不用额外传 accessKey/secretKey）
+
+轮换密码：
+  helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} \
+    --set auth.password='<新密码>' --reuse-values
+
+注意：ACL 开启后，所有客户端都必须带凭据；不带会被 broker 直接拒绝。
+{{- else }}
+
+⚠️ 认证未开启（auth.enabled=false），任何能连到 broker 的客户端都能收发消息。
+   生产环境请打开 auth.enabled。
+{{- end }}
+
+{{- if .Values.tls.enabled }}
+
+TLS 已开启（clientAuth={{ .Values.tls.clientAuth }}，证书有效期 {{ .Values.tls.validityDays }} 天）。
+
+{{- if include "rocketmq.tlsSelfSigned" . }}
+CA 由 chart 生成，导出后分发给客户端：
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "rocketmq.tlsCASecretName" . }} \
+    -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+
+{{- else }}
+使用你提供的证书 Secret：{{ .Values.tls.existingSecret }}
+{{- end }}
+
+客户端要加 JVM 参数才走 TLS（否则连不上）：
+
+  -Dtls.enable=true -Dtls.client.authServer=true \
+  -Dtls.test.mode.enable=false -Dtls.config.file=/path/to/tlsclient.properties
+
+tlsclient.properties 至少要有：
+  tls.client.trustCertPath=/path/to/ca.crt
+{{- if eq .Values.tls.clientAuth "require" }}
+  tls.client.keyPath=/path/to/client.key
+  tls.client.certPath=/path/to/client.crt
+{{- end }}
+{{- else }}
+
+TLS 未开启，broker 与客户端之间是明文传输。
+{{- end }}
+
+{{- if not .Values.broker.persistence.enabled }}
+
+⚠️ broker.persistence.enabled=false：消息存 emptyDir，Pod 重建即丢数据。
+{{- end }}

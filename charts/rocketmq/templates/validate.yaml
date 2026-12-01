@@ -1,0 +1,49 @@
+{{- /*
+  渲染期参数校验。
+
+  文件名不带下划线，Helm 才会真正执行它（下划线开头的是 partial，
+  顶层内容不会运行）。本文件正常渲染结果为空，Helm 会当作空清单跳过；
+  一旦命中 fail，helm install/template 直接中止，不用等 Pod 起不来才发现。
+*/}}
+
+{{- if lt (int .Values.broker.replicaCount) 1 }}
+{{- fail "broker.replicaCount 至少为 1" }}
+{{- end }}
+
+{{- if lt (int .Values.nameserver.replicaCount) 1 }}
+{{- fail "nameserver.replicaCount 至少为 1" }}
+{{- end }}
+
+{{- if and .Values.tls.enabled (not .Values.tls.selfSigned.enabled) (not .Values.tls.existingSecret) }}
+{{- fail "tls.enabled=true 时必须二选一：tls.selfSigned.enabled=true（自签）或 tls.existingSecret=<已有证书 Secret 名>" }}
+{{- end }}
+
+{{- if not (has .Values.tls.clientAuth (list "none" "optional" "require")) }}
+{{- fail "tls.clientAuth 只能是 none / optional / require" }}
+{{- end }}
+
+{{- if and .Values.auth.enabled (not .Values.auth.username) }}
+{{- fail "auth.enabled=true 时 auth.username 不能为空" }}
+{{- end }}
+
+{{- /*
+  JVM 内存按 limit 的百分比算（-XX:MaxRAMPercentage），必须有 limit。
+  没有 limit 时 JVM 会按宿主机内存算堆，容器里等于自杀。
+*/}}
+{{- if not .Values.broker.resources.limits.memory }}
+{{- fail "必须设置 broker.resources.limits.memory：JVM 用 -XX:MaxRAMPercentage 按 cgroup limit 算堆，没有 limit 会按宿主机内存算，极易被 OOMKilled" }}
+{{- end }}
+{{- if not .Values.nameserver.resources.limits.memory }}
+{{- fail "必须设置 nameserver.resources.limits.memory（同上）" }}
+{{- end }}
+
+{{- if and (gt (float64 .Values.broker.jvm.directMemoryPercentage) 0.0) (not .Values.broker.jvm.directMemorySize) }}
+{{- $sum := addf (float64 .Values.broker.jvm.maxRAMPercentage) (float64 .Values.broker.jvm.directMemoryPercentage) }}
+{{- if gt $sum 95.0 }}
+{{- fail (printf "broker 的 maxRAMPercentage(%v) + directMemoryPercentage(%v) = %v，超过 limit 的 95%%，加上 Metaspace/线程栈/CodeCache 后必然 OOMKilled，请调低" .Values.broker.jvm.maxRAMPercentage .Values.broker.jvm.directMemoryPercentage $sum) }}
+{{- end }}
+{{- end }}
+
+{{- if contains "apache/rocketmq" .Values.image.repository }}
+{{- fail "不能直接用上游 apache/rocketmq 镜像：目录结构、uid、启动脚本都与本 chart 不匹配，请使用 dockerfiles/rocketmq.Dockerfile 构建的信创镜像" }}
+{{- end }}
