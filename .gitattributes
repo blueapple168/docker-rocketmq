@@ -1,0 +1,16 @@
+# 统一行尾：容器里跑的脚本一旦被转成 CRLF，#!/bin/bash 后面会多出 \r，
+# 报 "bad interpreter: /bin/bash^M" —— 这个仓库在 Windows 上编辑过，必须锁死
+* text=auto eol=lf
+*.sh            text eol=lf
+*.Dockerfile    text eol=lf
+Dockerfile*     text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.env           text eol=lf
+*.md            text eol=lf
+*.conf          text eol=lf
+*.properties    text eol=lf
+*.xml           text eol=lf
+*.crt           -text
+*.pem           -text
+*.srl           -text

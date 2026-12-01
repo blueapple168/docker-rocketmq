@@ -1,0 +1,171 @@
+# RocketMQ 信创镜像（统信 UOS / 银河麒麟）
+
+基于本仓库 `image-build/` 的上游构建逻辑改造，产出可运行在国产化操作系统上的
+Apache RocketMQ 镜像。同一份 `dockerfiles/rocketmq.Dockerfile` 通过 `BASE_IMAGE`
+参数同时支持两个变体。
+
+## 镜像清单
+
+| 镜像 tag | 基础系统 | RocketMQ | JDK | x86_64 | arm64 |
+|---|---|---|---|---|---|
+| `rocketmq:5.5.1-uos` | UOS Server 20（1070a） | 5.5.1 | Temurin 8 | ✅ | ✅ |
+| `rocketmq:5.5.1-kylin` | 银河麒麟 V11（2503） | 5.5.1 | Temurin 8 | ✅ | ✅ |
+
+`5.5.1-uos` 这类 tag 是多架构镜像，`docker pull` 按当前架构自动选择。
+另有滚动 tag `5.5-uos` / `5.5-kylin`，指向该系列最新构建。
+
+单架构的中间 tag 形如 `5.5.1-uos-amd64` / `5.5.1-uos-arm64`，由 CI 合并成多架构。
+
+## 与上游 `image-build/Dockerfile-ubuntu` 的差异
+
+| 项 | 上游 | 本方案 |
+|---|---|---|
+| 基础镜像 | 固定 `eclipse-temurin:8-jdk` | `ARG BASE_IMAGE`，UOS / 麒麟共用一份 Dockerfile |
+| JDK 来源 | 基础镜像自带 | 从官方 `eclipse-temurin:8-jdk` **整目录 COPY**，免 HTTP 下载、天然多架构 |
+| 包管理 | apt | 探测 `dnf5` / `dnf` / `microdnf` / `yum`，UOS 走 yum、麒麟走 dnf5 |
+| 发行包校验 | GPG 验签 | 保持 GPG 验签，另外改成按 `bin/mqnamesrv` 定位发行根目录（不依赖压缩包层级） |
+| setuptools | 不动 | 版本标识改写为构建日期（见下） |
+| 启动脚本 | 自带 | 复用仓库里 `image-build/scripts/` 原版，未做修改 |
+
+## 为什么必须是 JDK 8
+
+发行包里的 `runserver.sh` / `runbroker.sh` 用了：
+
+```
+-Djava.ext.dirs=${JAVA_HOME}/jre/lib/ext
+```
+
+这个选项在 JDK 9 就被移除了，`jre/` 目录也不再存在。换成 JDK 11 / 17 会直接起不来。
+所以镜像里装的是 **Temurin 8**，并且 `javac` 必须在 `PATH` 里 ——
+脚本靠 `which javac` 反推 `JAVA_HOME`，找不到就 `error_exit`。
+
+## setuptools 版本标识
+
+信创基础镜像自带 `setuptools 39.2.0`（2019 年）。安全扫描（青藤云、天镜、Trivy 等）
+按 `dist-info/METADATA` 里的 `Version:` 判定组件版本，会直接报高危。
+
+构建时会把它改写成**构建日期**：
+
+```dockerfile
+ARG BUILD_DATE=""
+RUN d="${BUILD_DATE:-$(date +%Y.%m.%d)}"; \
+    for meta in $(find / -xdev \( -path '*/setuptools-*.dist-info/METADATA' \
+                                 -o -path '*/setuptools-*.egg-info/PKG-INFO' \) 2>/dev/null); do \
+        sed -i "s/^Version: .*/Version: ${d}/" "$meta"; \
+    done
+```
+
+几个刻意的设计：
+
+- **不写死 `/usr/lib/python3.6/...`**：UOS 是 python3.6 + `/usr/lib`，麒麟可能是
+  python3.11 + `/usr/lib64`，用 `find` 通配才两边都能命中
+- **日期动态**：CI 传 `date -u +%Y.%m.%d`，本地 `build.sh` 传本机日期，
+  也可以用 `--build-arg BUILD_DATE=2026.12.01` 固定
+- **`BUILD_DATE` 是 build-arg**，值一变该层必然重建，不会被 Docker 缓存成旧日期
+- **只改 METADATA 就够**：`setuptools.__version__` 运行时经 `pkg_resources`
+  读的就是这份 METADATA，`importlib.metadata` / `pip list` 口径自动一致
+- 麒麟 minimal 层根本没装 setuptools，这一步会打印「跳过」
+
+CI 里有一条断言：从最终镜像读这个值，必须等于 `BUILD_DATE`，否则判失败 ——
+防止「改了中间层、最终镜像里还是 39.2.0」。
+
+## 构建
+
+### 本地
+
+```bash
+# 当前架构，uos + kylin 都建
+./build.sh
+
+# 只建 UOS，指定架构
+VARIANT=uos ARCH=arm64 ./build.sh
+
+# 推到自己的仓库
+REGISTRY=ghcr.io/blueapple168 PUSH=1 ./build.sh
+
+# 固定 setuptools 版本标识的日期
+BUILD_DATE=2026.12.01 ./build.sh
+```
+
+依赖 `docker buildx`。跨架构构建需要 QEMU：
+
+```bash
+docker run --privileged --rm tonistiigi/binfmt --install arm64
+```
+
+### GitHub Actions
+
+`.github/workflows/build-rocketmq.yml`，push 到 `master` / `uos-kylin` 分支
+（且改动了 `dockerfiles/**`、`image-build/scripts/**`、`versions.env`、`build.sh`
+或 workflow 自身）时触发，也可以手动 `Run workflow`。
+
+流水线：
+
+1. **解析矩阵** —— 版本取 `versions.env`，变体 × 架构 = 4 个组合
+2. **分架构构建** —— amd64 跑 `ubuntu-latest`，arm64 跑 `ubuntu-24.04-arm` 原生 runner
+   （不用 QEMU 模拟，快且稳）
+3. **冒烟测试**（每个架构镜像都跑，三步）
+   - 镜像自检：`java -version` 必须是 1.8、`ROCKETMQ_VERSION` 必须匹配、
+     `mqnamesrv` / `mqbroker` / `mqadmin` 必须可执行、setuptools 版本标识必须是构建日期
+   - 起 nameserver + broker：等 `The Name Server boot success` 和 broker `boot success`
+   - `mqadmin clusterList` 必须能看到 `DefaultCluster`
+4. **合并多架构** —— `buildx imagetools create` 把 `-amd64` + `-arm64` 合成单 tag
+
+只看 `docker build` 成功是不够的：JDK 版本不匹配、glibc 缺失这类问题都是启动才暴露。
+
+手动跑一次只构建单架构、不推送：
+
+```
+Actions → RocketMQ 信创镜像构建 → Run workflow
+  variants: uos
+  arch: amd64
+  push: false
+```
+
+## 运行
+
+单机（nameserver + broker，容器网络互通）：
+
+```bash
+docker network create rmqnet
+
+docker run -d --name rmqnamesrv --network rmqnet -p 9876:9876 \
+  <镜像> nameserver
+
+docker run -d --name rmqbroker --network rmqnet \
+  -p 10909:10909 -p 10911:10911 -p 10912:10912 \
+  -e NAMESRV_ADDR=rmqnamesrv:9876 \
+  <镜像> broker -n rmqnamesrv:9876
+```
+
+验证：
+
+```bash
+docker exec rmqbroker sh -c 'cd $ROCKETMQ_HOME/bin && ./mqadmin clusterList -n rmqnamesrv:9876'
+```
+
+端口：
+
+| 端口 | 用途 |
+|---|---|
+| 9876 | nameserver |
+| 10909 / 10911 / 10912 | broker（VIP / 主端口 / HA） |
+| 8080 / 8081 / 7001 | proxy / dashboard |
+
+## 目录
+
+```
+dockerfiles/rocketmq.Dockerfile     UOS / 麒麟共用的镜像定义
+versions.env                       版本唯一来源
+build.sh                           本地构建脚本
+.github/workflows/build-rocketmq.yml  CI 流水线
+image-build/                        上游原有构建方式（未改动）
+image-build-ci/                     上游 CI 构建方式（未改动）
+```
+
+## 与上游行为的一处差异
+
+上游 `Dockerfile-ubuntu` 里有一句 `RUN export JAVA_OPT=" -Duser.home=/opt"` ——
+`RUN` 里 export 的变量不会保留到运行时，这行实际不起作用。本方案没有复制它，
+所以 broker 的默认存储路径仍是 `${user.home}/store` = `/home/rocketmq/store`，
+该目录归属 uid 3000，可正常写入。

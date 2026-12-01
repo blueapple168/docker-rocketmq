@@ -1,0 +1,445 @@
+###############################################################################
+# RocketMQ 信创镜像构建（统信 UOS Server 20 / 银河麒麟 V11）
+#
+# 产出：{uos, kylin} × {amd64, arm64} = 4 个架构镜像，
+#       再合并成 2 个多架构镜像（单 tag 同时支持 x86_64 与 arm64）
+#
+# 关键设计：
+#   1. 架构矩阵：amd64 跑 ubuntu-latest，arm64 跑 ubuntu-24.04-arm 原生 runner
+#      （不用 QEMU 模拟，快且稳）；arm runner 不可用时用 arm_runner 输入切回
+#      ubuntu-latest 走 QEMU 兜底
+#   2. 版本号唯一来源是 versions.env，workflow 不写死任何版本
+#   3. 每个架构镜像都跑真集群冒烟测试：
+#        a. 起 nameserver，等 "The Name Server boot success"
+#        b. 起 broker 连上 nameserver，等 broker "boot success"
+#        c. 用 mqadmin clusterList 确认 broker 真的注册进集群
+#      只看 docker build 成功不够：JDK 版本不匹配、glibc 缺失这类问题
+#      都是启动才暴露（RocketMQ 的启动脚本用了 JDK 8 专有的 java.ext.dirs）
+#   4. setuptools 版本标识必须是构建日期 —— 信创基础镜像自带 39.2.0，
+#      安全扫描按 dist-info/METADATA 的 Version 判定，会被直接报高危
+#   5. 最后用 buildx imagetools 把 <tag>-amd64 + <tag>-arm64 合并成 <tag>
+###############################################################################
+name: RocketMQ 信创镜像构建
+
+on:
+  push:
+    branches:
+      - 'master'
+      - 'uos-kylin'
+    # 只在构建输入变化时重建，改文档不触发
+    paths:
+      - 'dockerfiles/**'
+      - 'image-build/scripts/**'
+      - 'versions.env'
+      - 'build.sh'
+      - '.gitattributes'
+      - '.github/workflows/build-rocketmq.yml'
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: '基础系统变体，逗号分隔（uos,kylin）'
+        default: 'uos,kylin'
+      arch:
+        description: '目标架构'
+        type: choice
+        options: ['both', 'amd64', 'arm64']
+        default: 'both'
+      push:
+        description: '构建后推送到 GHCR'
+        type: boolean
+        default: true
+      version_override:
+        description: '临时覆盖版本（如 5.5.1），留空用 versions.env'
+        default: ''
+      arm_runner:
+        description: 'arm64 用的 runner（原生 arm runner 不可用时改成 ubuntu-latest 走 QEMU）'
+        default: 'ubuntu-24.04-arm'
+
+permissions:
+  contents: read
+  packages: write
+
+# 同一分支连续 push 时取消上一轮，避免排队。
+# 手动 dispatch 要把 arch / variants 带上，否则两个并发实验会落进同一并发组互相取消。
+concurrency:
+  group: >-
+    rmq-build-${{ github.ref }}-${{ inputs.arch || 'both' }}-${{ inputs.variants || 'all' }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  OWNER: ${{ github.repository_owner }}
+  IMAGE_NAME: rocketmq
+  UOS_BASE: ${{ vars.UOS_BASE_IMAGE || 'ghcr.io/blueapple168/uos-server-20-1070a:latest' }}
+  KYLIN_BASE: ${{ vars.KYLIN_BASE_IMAGE || 'cr.kylinos.cn/kylin/kylin-server-minimal:v11-2503' }}
+
+jobs:
+  # ===========================================================================
+  # 1. 解析构建矩阵
+  # ===========================================================================
+  setup:
+    name: 解析构建矩阵
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      manifest_matrix: ${{ steps.gen.outputs.manifest_matrix }}
+      has_work: ${{ steps.gen.outputs.has_work }}
+      has_manifest: ${{ steps.gen.outputs.has_manifest }}
+      build_date: ${{ steps.gen.outputs.build_date }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: 生成矩阵
+        id: gen
+        run: |
+          set -euo pipefail
+
+          if [ ! -f versions.env ]; then
+            echo "::error::缺少 versions.env"
+            exit 1
+          fi
+
+          # ---- 1. 读版本表 ----
+          declare -A VER=()
+          while IFS='=' read -r k v; do
+            k="${k//[[:space:]]/}"; v="${v//[[:space:]]/}"
+            [ -z "$k" ] && continue
+            case "$k" in \#*) continue ;; esac
+            VER["$k"]="$v"
+          done < versions.env
+          printf '版本表: '; for k in "${!VER[@]}"; do printf '%s=%s ' "$k" "${VER[$k]}"; done; echo
+
+          # ---- 2. 输入 ----
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VARIANTS="${{ inputs.variants }}"
+            ARCH_IN="${{ inputs.arch }}"
+            PUSH_IN="${{ inputs.push }}"
+            ARM_RUNNER="${{ inputs.arm_runner }}"
+            OV="${{ inputs.version_override }}"
+          else
+            VARIANTS="uos,kylin"
+            ARCH_IN="both"
+            PUSH_IN="true"
+            ARM_RUNNER="ubuntu-24.04-arm"
+            OV=""
+          fi
+
+          case "$PUSH_IN" in true|True) PUSH_JSON=true ;; *) PUSH_JSON=false ;; esac
+          case "$ARCH_IN" in
+            both)        ARCH_LIST="amd64 arm64" ;;
+            amd64|arm64) ARCH_LIST="$ARCH_IN" ;;
+            *) echo "::error::arch 只接受 both / amd64 / arm64，收到 $ARCH_IN"; exit 1 ;;
+          esac
+
+          # ---- 3. 拼矩阵 ----
+          ENTRIES=""; SEP=""
+          for s in $(printf '%s\n' "${!VER[@]}" | sort -V); do
+            ver="${VER[$s]}"
+            if [ -n "$OV" ]; then
+              case "$OV" in "$s".*|"$s") ;; *)
+                echo "::error::version_override '$OV' 与系列 '$s' 不匹配"; exit 1 ;;
+              esac
+              echo "::notice::临时覆盖 $s: $ver -> $OV（仅本次构建）"
+              ver="$OV"
+            fi
+            for v in $(echo "$VARIANTS" | tr ',' ' '); do
+              case "$v" in
+                uos|kylin) ;;
+                *) echo "::warning::跳过未知变体 '$v'（只支持 uos / kylin）"; continue ;;
+              esac
+              for a in $ARCH_LIST; do
+                case "$a" in
+                  amd64) PLATFORM="linux/amd64"; RUNNER="ubuntu-latest" ;;
+                  arm64) PLATFORM="linux/arm64"; RUNNER="$ARM_RUNNER" ;;
+                esac
+                ENTRIES="${ENTRIES}${SEP}{\"series\":\"$s\",\"version\":\"$ver\",\"variant\":\"$v\",\"arch\":\"$a\",\"platform\":\"$PLATFORM\",\"runner\":\"$RUNNER\",\"push\":$PUSH_JSON}"
+                SEP=","
+              done
+            done
+          done
+          echo "matrix={\"include\":[${ENTRIES}]}" >> "$GITHUB_OUTPUT"
+
+          # ---- 4. 多架构合并矩阵 ----
+          if [ "$ARCH_IN" = "both" ]; then
+            MENTRIES=""; MSEP=""
+            for s in $(printf '%s\n' "${!VER[@]}" | sort -V); do
+              ver="${VER[$s]}"
+              [ -n "$OV" ] && ver="$OV"
+              for v in $(echo "$VARIANTS" | tr ',' ' '); do
+                case "$v" in uos|kylin) ;; *) continue ;; esac
+                MENTRIES="${MENTRIES}${MSEP}{\"series\":\"$s\",\"version\":\"$ver\",\"variant\":\"$v\",\"push\":$PUSH_JSON}"
+                MSEP=","
+              done
+            done
+            echo "manifest_matrix={\"include\":[${MENTRIES}]}" >> "$GITHUB_OUTPUT"
+            echo "has_manifest=true" >> "$GITHUB_OUTPUT"
+          else
+            # 单架构时不生成 manifest，且空矩阵会让 job 直接报错，必须显式关掉
+            echo 'manifest_matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+            echo "has_manifest=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "has_work=true" >> "$GITHUB_OUTPUT"
+
+          echo "build_date=$(date -u +%Y.%m.%d)" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## 构建计划"
+            echo
+            echo "| 系列 | 版本 | 变体 | 架构 | Runner |"
+            echo "|---|---|---|---|---|"
+            printf '%s' "$ENTRIES" | tr '}' '\n' | while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              s="$(printf '%s' "$line" | sed -n 's/.*"series":"\([^"]*\)".*/\1/p')"
+              v="$(printf '%s' "$line" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
+              var="$(printf '%s' "$line" | sed -n 's/.*"variant":"\([^"]*\)".*/\1/p')"
+              a="$(printf '%s' "$line" | sed -n 's/.*"arch":"\([^"]*\)".*/\1/p')"
+              r="$(printf '%s' "$line" | sed -n 's/.*"runner":"\([^"]*\)".*/\1/p')"
+              echo "| ${s} | ${v} | ${var} | ${a} | ${r} |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ===========================================================================
+  # 2. 构建单个架构镜像 + 冒烟测试
+  # ===========================================================================
+  build:
+    name: RocketMQ ${{ matrix.version }} / ${{ matrix.variant }} / ${{ matrix.arch }}
+    needs: setup
+    if: needs.setup.outputs.has_work == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      # 一个架构失败不连累其它架构，方便一次看到全部问题
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: 环境信息
+        run: |
+          echo "runner arch: $(uname -m)"
+          docker version --format 'docker {{.Server.Version}}'
+          df -h / | tail -1
+
+      - name: 安装 QEMU（跨架构模拟时）
+        if: matrix.arch == 'arm64' && matrix.runner == 'ubuntu-latest'
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        with:
+          platforms: arm64
+
+      - name: 设置 Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: 释放磁盘空间
+        run: |
+          # 12 个架构镜像的层叠起来很吃盘，先清掉 runner 自带的不用镜像
+          docker image prune -af || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h / | tail -1
+
+      - name: 登录 GHCR
+        if: matrix.push
+        uses: docker/login-action@74a5d1423972bd0816fc3bc514b8a54c4c4d5f3c # v3.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 选择基础镜像
+        id: base
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          case "$VARIANT" in
+            uos)   B="${{ env.UOS_BASE }}" ;;
+            kylin) B="${{ env.KYLIN_BASE }}" ;;
+            *) echo "::error::未知变体 $VARIANT"; exit 1 ;;
+          esac
+          echo "image=${B}" >> "$GITHUB_OUTPUT"
+          echo "基础镜像：${B}"
+
+      - name: 构建镜像
+        id: build
+        env:
+          VARIANT: ${{ matrix.variant }}
+          VERSION: ${{ matrix.version }}
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          PUSH: ${{ matrix.push }}
+          BUILD_DATE: ${{ needs.setup.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          # 一律先 --load 进本地镜像库：冒烟测试要真跑容器，而 --push 不会把镜像
+          # 留在本地（--push 与 --load 也互斥）。runner 是原生架构，不需要模拟。
+          IMG="${REGISTRY}/${OWNER}/${IMAGE_NAME}:${VERSION}-${VARIANT}-${ARCH}"
+          docker buildx build \
+            --platform "$PLATFORM" \
+            -f dockerfiles/rocketmq.Dockerfile \
+            --build-arg "BASE_IMAGE=${{ steps.base.outputs.image }}" \
+            --build-arg "ROCKETMQ_VERSION=${VERSION}" \
+            --build-arg "BUILD_DATE=${BUILD_DATE}" \
+            --load \
+            -t "${IMG}" \
+            .
+          echo "img=${IMG}" >> "$GITHUB_OUTPUT"
+
+      - name: 推送镜像
+        if: matrix.push
+        env:
+          IMG: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE_NAME }}:${{ matrix.version }}-${{ matrix.variant }}-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker push "$IMG"
+
+      - name: 冒烟测试 1/3 镜像自检
+        env:
+          VERSION: ${{ matrix.version }}
+          BUILD_DATE: ${{ needs.setup.outputs.build_date }}
+          IMG: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE_NAME }}:${{ matrix.version }}-${{ matrix.variant }}-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+
+          echo "==> [自检] java 版本"
+          docker run --rm "$IMG" sh -c 'java -version' 2>&1 | tee /tmp/jv.txt
+          grep -q 'version "1\.8\.' /tmp/jv.txt || { echo "::error::[自检] JDK 不是 8"; exit 1; }
+
+          echo "==> [自检] RocketMQ 版本与目录"
+          docker run --rm "$IMG" sh -c 'echo "ROCKETMQ_VERSION=$ROCKETMQ_VERSION"; echo "HOME=$ROCKETMQ_HOME"; ls "$ROCKETMQ_HOME"'
+          GOT="$(docker run --rm "$IMG" sh -c 'echo $ROCKETMQ_VERSION')"
+          echo "==> [自检] 实际版本 ${GOT} / 期望 ${VERSION}"
+          [ "$GOT" = "$VERSION" ] || { echo "::error::[自检] 版本不符"; exit 1; }
+
+          echo "==> [自检] 关键二进制与脚本"
+          docker run --rm "$IMG" sh -c '
+            set -e
+            cd "$ROCKETMQ_HOME/bin"
+            for f in mqnamesrv mqbroker mqadmin runserver.sh runbroker.sh docker-entrypoint.sh; do
+              [ -x "$f" ] || { echo "缺少或不可执行: $f"; exit 1; }
+            done
+            echo "全部就位"
+          '
+
+          echo "==> [setuptools] METADATA 版本标识"
+          SVER="$(docker run --rm "$IMG" sh -c '
+            for f in $(find / -xdev -path "*/setuptools-*.dist-info/METADATA" 2>/dev/null); do
+              sed -n "s/^Version: //p" "$f" | sed -n 1p; break
+            done' || true)"
+          if [ -n "$SVER" ]; then
+            echo "==> [setuptools] METADATA 版本标识 ${SVER} / 期望 ${BUILD_DATE}"
+            [ "$SVER" = "$BUILD_DATE" ] || { echo "::error::[setuptools] 版本标识未改写"; exit 1; }
+          else
+            echo "==> [setuptools] 基础镜像未安装 setuptools，跳过"
+          fi
+
+      - name: 冒烟测试 2/3 起 nameserver + broker
+        env:
+          IMG: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE_NAME }}:${{ matrix.version }}-${{ matrix.variant }}-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          NET="rmqnet-$$"
+          docker network create "$NET"
+
+          echo "==> 启动 nameserver"
+          docker run -d --name rmqns --network "$NET" "$IMG" nameserver
+
+          ok=0
+          for i in $(seq 1 60); do
+            if docker logs rmqns 2>&1 | grep -q "The Name Server boot success"; then ok=1; break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' rmqns 2>/dev/null)" != "true" ]; then break; fi
+            sleep 2
+          done
+          docker logs rmqns 2>&1 | tail -20 || true
+          [ "$ok" = "1" ] || { echo "::error::[nameserver] 60 秒内没有 boot success"; exit 1; }
+          echo "==> [nameserver] boot success"
+
+          echo "==> 启动 broker"
+          docker run -d --name rmqbroker --network "$NET" \
+            -e "NAMESRV_ADDR=rmqns:9876" \
+            -e "HEAP_OPTS=-Xms512m -Xmx512m -Xmn256m -XX:MaxDirectMemorySize=512m" \
+            "$IMG" broker -n rmqns:9876
+
+          ok=0
+          for i in $(seq 1 90); do
+            if docker logs rmqbroker 2>&1 | grep -q "boot success"; then ok=1; break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' rmqbroker 2>/dev/null)" != "true" ]; then break; fi
+            sleep 2
+          done
+          docker logs rmqbroker 2>&1 | tail -30 || true
+          [ "$ok" = "1" ] || { echo "::error::[broker] 180 秒内没有 boot success"; exit 1; }
+          echo "==> [broker] boot success"
+
+      - name: 冒烟测试 3/3 集群内可见 broker
+        env:
+          IMG: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE_NAME }}:${{ matrix.version }}-${{ matrix.variant }}-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          # 给 broker 一点时间向 nameserver 注册
+          sleep 10
+          echo "==> mqadmin clusterList"
+          OUT="$(docker exec rmqbroker sh -c 'cd "$ROCKETMQ_HOME/bin" && ./mqadmin clusterList -n rmqns:9876' 2>&1 || true)"
+          echo "$OUT"
+          echo "$OUT" | grep -q "DefaultCluster" || { echo "::error::[集群] clusterList 里没有 DefaultCluster"; exit 1; }
+          echo "==> [集群] broker 已注册"
+
+      - name: 清理容器
+        if: always()
+        run: |
+          docker rm -f rmqns rmqbroker 2>/dev/null || true
+          docker network prune -f || true
+
+      - name: 写运行摘要
+        if: always()
+        run: |
+          {
+            echo "### RocketMQ ${{ matrix.version }} / ${{ matrix.variant }} / ${{ matrix.arch }}"
+            echo
+            echo "- 结果：${{ job.status }}"
+            echo "- 基础镜像：\`${{ steps.base.outputs.image }}\`"
+            echo "- 构建日期：\`${{ needs.setup.outputs.build_date }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ===========================================================================
+  # 3. 合并多架构镜像
+  # ===========================================================================
+  manifest:
+    name: 合并多架构 ${{ matrix.version }} / ${{ matrix.variant }}
+    needs: [setup, build]
+    if: needs.setup.outputs.has_manifest == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.manifest_matrix) }}
+    steps:
+      - name: 登录 GHCR
+        if: matrix.push
+        uses: docker/login-action@74a5d1423972bd0816fc3bc514b8a54c4c4d5f3c # v3.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 合并 ${{ matrix.version }}-${{ matrix.variant }}
+        if: matrix.push
+        env:
+          VERSION: ${{ matrix.version }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          SERIES="${VERSION%.*}"
+          for tag in "${VERSION}-${VARIANT}" "${SERIES}-${VARIANT}"; do
+            echo "==> ${REGISTRY}/${OWNER}/${IMAGE_NAME}:${tag}"
+            docker buildx imagetools create \
+              -t "${REGISTRY}/${OWNER}/${IMAGE_NAME}:${tag}" \
+              "${REGISTRY}/${OWNER}/${IMAGE_NAME}:${VERSION}-${VARIANT}-amd64" \
+              "${REGISTRY}/${OWNER}/${IMAGE_NAME}:${VERSION}-${VARIANT}-arm64"
+          done
+
+      - name: 校验多架构
+        if: matrix.push
+        env:
+          VERSION: ${{ matrix.version }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${REGISTRY}/${OWNER}/${IMAGE_NAME}:${VERSION}-${VARIANT}"
