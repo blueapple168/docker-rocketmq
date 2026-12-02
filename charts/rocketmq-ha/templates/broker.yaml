@@ -189,7 +189,7 @@ spec:
             # mqadmin 固定读 $ROCKETMQ_HOME/conf/tools.yml，用 subPath 挂进去，
             # 不能整目录挂，否则会把镜像自带的 logback 配置盖掉
             - name: config
-              mountPath: /home/rocketmq/conf/tools.yml
+              mountPath: {{ include "rocketmq.home" . }}/conf/tools.yml
               subPath: tools.yml
               readOnly: true
             - name: store

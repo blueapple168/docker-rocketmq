@@ -48,6 +48,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "%s-nameserver" (include "rocketmq.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "rocketmq.nameserver.headless" -}}
+{{- printf "%s-nameserver-headless" (include "rocketmq.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- define "rocketmq.broker.fullname" -}}
 {{- printf "%s-broker" (include "rocketmq.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
@@ -69,8 +73,47 @@ app.kubernetes.io/component: broker
 {{- printf "%s:%s" .Values.image.repository (toString .Values.image.tag) -}}
 {{- end -}}
 
+{{/*
+  镜像内的 ROCKETMQ_HOME。
+
+  Dockerfile 里是 /home/rocketmq/rocketmq-${ROCKETMQ_VERSION}，所以 mqadmin 读的
+  tools.yml 在 ${ROCKETMQ_HOME}/conf/tools.yml，而不是 /home/rocketmq/conf/。
+  volumeMounts.mountPath 不支持 $(ENV) 展开，只能在这里按 tag 反推版本号
+  （tag 约定是 <version>-<uos|kylin>）。万一镜像改了目录布局，用
+  values.rocketmqHome 覆盖。
+*/}}
+{{- define "rocketmq.home" -}}
+{{- if .Values.rocketmqHome -}}
+{{- .Values.rocketmqHome -}}
+{{- else -}}
+{{- $v := regexReplaceAll "-(uos|kylin)$" (toString .Values.image.tag) "" -}}
+{{- printf "/home/rocketmq/rocketmq-%s" $v -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+  nameserver 地址列表（分号分隔），broker 与客户端都用它。
+
+  为什么不能只给一个 ClusterIP：
+    RocketMQ 的每个 nameserver 各自维护一份 broker 路由表，broker 启动时会
+    向列表里**每一个** nameserver 注册。如果只给一个 Service 的 ClusterIP，
+    kube-proxy 会把连接只转发到其中一个 Pod —— 结果是那个 nameserver 有路由，
+    其余 nameserver 是空的。客户端一旦查到空的那个，就"找不到 broker"。
+    这个现象很隐蔽：broker 日志显示 boot success，TCP 也通，就是 clusterList 空。
+
+  所以 nameserver 必须是 StatefulSet（Pod 名稳定）+ headless Service，
+  再把 pod-0 / pod-1 ... 的完整地址拼成列表。
+*/}}
 {{- define "rocketmq.nameserverAddr" -}}
-{{- printf "%s:%d" (include "rocketmq.nameserver.fullname" .) (int .Values.nameserver.port) -}}
+{{- $h := include "rocketmq.nameserver.headless" . -}}
+{{- $p := int .Values.nameserver.port -}}
+{{- $base := include "rocketmq.nameserver.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $out := list -}}
+{{- range $i := until (int .Values.nameserver.replicaCount) -}}
+{{- $out = append $out (printf "%s-%d.%s.%s.svc:%d" $base $i $h $ns $p) -}}
+{{- end -}}
+{{- join ";" $out -}}
 {{- end -}}
 
 {{/* ===========================================================================

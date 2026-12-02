@@ -1,4 +1,5 @@
 {{- $nsName := include "rocketmq.nameserver.fullname" . }}
+{{- $nsHeadless := include "rocketmq.nameserver.headless" . }}
 {{- $tlsOpts := include "rocketmq.tlsJvmOpts" (dict "Values" .Values "component" "nameserver") }}
 {{- $jvmExt := printf "%s %s" $tlsOpts (.Values.nameserver.jvm.extraOpts | default "") | trim }}
 {{- $heapOpts := include "rocketmq.heapOpts" (dict "jvm" .Values.nameserver.jvm "limit" .Values.nameserver.resources.limits.memory) }}
@@ -15,6 +16,30 @@ data:
     {{- . | trim | nindent 4 }}
     {{- end }}
 ---
+# headless：给每个 nameserver Pod 一个稳定 DNS（<pod>.<headless>.<ns>.svc），
+# broker 靠它把路由注册到每一个 nameserver
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $nsHeadless }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rocketmq.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nameserver
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "rocketmq.nameserver.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: nameserver
+      port: {{ .Values.nameserver.port }}
+      targetPort: nameserver
+      protocol: TCP
+---
+# ClusterIP 仅用于 kubectl port-forward / 临时调试。
+# ⚠️ 不要把它当作客户端的 namesrvAddr：它负载均衡到单个 Pod，
+#    会命中没有路由表的 nameserver。客户端请用 NOTES 里打印的完整列表。
 apiVersion: v1
 kind: Service
 metadata:
@@ -34,7 +59,7 @@ spec:
       protocol: TCP
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ $nsName }}
   namespace: {{ .Release.Namespace }}
@@ -43,6 +68,8 @@ metadata:
     app.kubernetes.io/component: nameserver
 spec:
   replicas: {{ .Values.nameserver.replicaCount }}
+  serviceName: {{ $nsHeadless }}
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       {{- include "rocketmq.nameserver.selectorLabels" . | nindent 6 }}
@@ -86,7 +113,7 @@ spec:
                   fieldPath: status.podIP
             # nameserver 的证书要能被 broker 用服务名校验通过
             - name: HEADLESS_SVC
-              value: {{ $nsName }}
+              value: {{ $nsHeadless }}
             - name: VALIDITY_DAYS
               value: {{ .Values.tls.validityDays | quote }}
             - name: KEY_PASSWORD
@@ -151,6 +178,13 @@ spec:
             - name: config
               mountPath: /home/rocketmq/conf-extra
               readOnly: true
+            # 让在 nameserver Pod 里跑 mqadmin 也能拿到管理员凭据。
+            # 不挂的话会读到镜像自带的 conf/tools.yml（上游示例账号 rocketmq2），
+            # 报 "User:rocketmq2 is not found"。
+            - name: broker-conf
+              mountPath: {{ include "rocketmq.home" . }}/conf/tools.yml
+              subPath: tools.yml
+              readOnly: true
             {{- if .Values.tls.enabled }}
             - name: tls-config
               mountPath: /home/rocketmq/tls
@@ -163,6 +197,9 @@ spec:
         - name: config
           configMap:
             name: {{ $nsName }}-config
+        - name: broker-conf
+          configMap:
+            name: {{ include "rocketmq.broker.fullname" . }}-config
         {{- if .Values.tls.enabled }}
         - name: tls-config
           configMap:

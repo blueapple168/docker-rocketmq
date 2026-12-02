@@ -1,7 +1,14 @@
 RocketMQ {{ .Chart.AppVersion }} 已部署到命名空间 {{ .Release.Namespace }}。
 
-NameServer 地址（客户端 namesrvAddr / NAMESRV_ADDR 填这个）：
+NameServer 地址（客户端 namesrvAddr / NAMESRV_ADDR 用这一整串，分号分隔）：
+
   {{ include "rocketmq.nameserverAddr" . }}
+
+⚠️ 不要用 {{ include "rocketmq.nameserver.fullname" . }}:{{ .Values.nameserver.port }}
+   这个 ClusterIP 当客户端地址。RocketMQ 每个 nameserver 各自维护一份 broker
+   路由表，ClusterIP 只会把连接转发到其中一个 Pod，命中没有路由的那个就会
+   "查不到 broker"（表现为 mqadmin clusterList 只有表头）。那个 Service 只
+   用于 kubectl port-forward 调试。
 
 Broker：
   客户端实际连的是 nameserver 返回的 brokerIP1（K8s 下即 Pod IP），

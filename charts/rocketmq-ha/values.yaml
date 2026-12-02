@@ -27,6 +27,10 @@ image:
 # -- 内网仓库通常需要认证，在这里填 imagePullSecret 名称
 imagePullSecrets: []
 
+# -- 覆盖镜像内的 ROCKETMQ_HOME。留空则按 image.tag 反推
+#    （/home/rocketmq/rocketmq-<version>），mqadmin 从这里读 conf/tools.yml
+rocketmqHome: ""
+
 # -- 集群名，对应 brokerClusterName
 clusterName: DefaultCluster
 
