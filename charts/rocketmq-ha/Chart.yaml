@@ -5,7 +5,7 @@ description: |
   nameserver + broker 一体化部署，默认开启 ACL 2.0 密码认证，
   可选 TLS 加密传输：自签 CA 默认 100 年有效期，也可挂载自有证书。
 type: application
-version: 1.0.0
+version: 1.0.1
 appVersion: "5.5.1"
 kubeVersion: ">=1.24.0-0"
 keywords:
